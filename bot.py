@@ -14,7 +14,7 @@ from vinted import fetch_vinted
 # --- Konfiguracja ze zmiennych środowiskowych ---
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 ALERT_CHANNEL_ID = int(os.getenv("ALERT_CHANNEL_ID", "0") or "0")
-LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "300") or "300")
+LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "100") or "100")
 PORT = int(os.getenv("PORT", "10000") or "10000")
 
 # Progi oceny okazji i założenia kosztowe (do dostosowania)
