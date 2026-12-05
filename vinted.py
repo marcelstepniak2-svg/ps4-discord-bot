@@ -1,3 +1,4 @@
+import os
 import statistics
 import time
 from typing import Any
@@ -15,6 +16,13 @@ SEARCHES: dict[str, str] = {
     "the_last_of_us_ps4": "the last of us ps4",
     "spider_man_ps4": "spider-man ps4",
 }
+
+# Koszt dla kupującego = cena + ochrona kupujących + wysyłka.
+# Jeśli Vinted poda w ofercie cenę łączną z ochroną (total_item_price), bot użyje jej.
+# W przeciwnym razie ochrona liczona jest wzorem: stała + procent ceny (do dopasowania).
+PROTECTION_FIXED = float(os.getenv("PROTECTION_FIXED", "0.70") or "0.70")
+PROTECTION_RATE = float(os.getenv("PROTECTION_RATE", "0.05") or "0.05")
+SHIPPING_COST = float(os.getenv("SHIPPING_COST", "9.0") or "9.0")
 
 PER_PAGE = 40          # ile ofert na jedno wyszukiwanie
 MAX_PRICE = 80         # ignoruj oferty droższe niż tyle (PLN), None = bez limitu
@@ -46,6 +54,25 @@ def _parse_price(raw: Any) -> float | None:
         return float(raw)
     except (TypeError, ValueError):
         return None
+
+
+_warned_fallback = False
+
+
+def _price_with_protection(it: dict[str, Any], price: float) -> float:
+    """Dolna cena z aplikacji (z ochroną kupujących). Najpierw bierzemy ją prosto z Vinted."""
+    global _warned_fallback
+    for field in ("total_item_price", "total_price"):
+        val = _parse_price(it.get(field))
+        if val is not None and val >= price:
+            return val
+    fee = _parse_price(it.get("service_fee"))
+    if fee is not None and fee > 0:
+        return price + fee
+    if not _warned_fallback:
+        _warned_fallback = True
+        print(f"[WARN] Vinted nie podał ceny z ochroną, liczę wzorem. Pola oferty: {sorted(it.keys())}")
+    return price + PROTECTION_FIXED + price * PROTECTION_RATE
 
 
 def _search(session: requests.Session, query: str) -> list[dict[str, Any]] | None:
@@ -103,13 +130,16 @@ def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
             item_id = str(it.get("id", "")).strip()
             if not item_id:
                 continue
-            prices.append(price)
+            with_protection = _price_with_protection(it, price)
+            total_cost = round(with_protection + SHIPPING_COST, 2)
+            prices.append(total_cost)
             listings.append(
                 {
                     "id": item_id,
                     "key": key,
                     "title": str(it.get("title", "Bez tytułu")),
                     "price": price,
+                    "total_cost": total_cost,
                     "currency": "PLN",
                     "url": it.get("url") or f"{BASE_URL}/items/{item_id}",
                 }
