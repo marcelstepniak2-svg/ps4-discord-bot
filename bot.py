@@ -1,269 +1,428 @@
 import asyncio
-from dataclasses import dataclass
 import json
-import logging
 import os
-from statistics import median
+import statistics
 import threading
 
-from curl_cffi import requests as cffi_requests
+from typing import Any
+
+
+
 import discord
-from discord.ext import commands, tasks
+
+from discord.ext import commands
+
 from flask import Flask
 
-# =====================================================================
-# KONFIGURACJA BOTA I KANAŁU
-# =====================================================================
-ALERT_CHANNEL_ID: int = int(os.environ.get("ALERT_CHANNEL_ID", "0"))
-LOOP_INTERVAL_SECONDS: int = int(os.environ.get("LOOP_INTERVAL_SECONDS", "120"))
-SEEN_IDS_FILE: str = os.environ.get("SEEN_IDS_FILE", "seen_listings.json")
-
-# Konfigurowalne progi okazji i koszty (założenia orientacyjne)
-MIN_DISCOUNT_PCT: float = float(os.environ.get("MIN_DISCOUNT_PCT", "20.0"))
-MIN_DISCOUNT_ABS: float = float(os.environ.get("MIN_DISCOUNT_ABS", "35.0"))
-SHIPPING_COST: float = float(os.environ.get("SHIPPING_COST", "12.0"))
-PLATFORM_FEE_RATE: float = float(os.environ.get("PLATFORM_FEE_RATE", "0.10"))
-EXTRA_COST: float = float(os.environ.get("EXTRA_COST", "0.0"))
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-)
-logger = logging.getLogger("ps4_discord_bot")
 
 
-@dataclass
-class Listing:
-    listing_id: str
-    title: str
-    price: float
-    currency: str
-    url: str
-    condition: str = "nie podano"
+from vinted import fetch_vinted
 
 
-@dataclass
-class Comparable:
-    title: str
-    price: float
-    currency: str
-    is_sold: bool
-    age_days: int
+
+# --- Konfiguracja ze zmiennych środowiskowych ---
+
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
+
+ALERT_CHANNEL_ID = int(os.getenv("ALERT_CHANNEL_ID", "0") or "0")
+
+LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "300") or "300")
+
+PORT = int(os.getenv("PORT", "10000") or "10000")
 
 
-# =====================================================================
-# SERWER KEEP-ALIVE (FLASK W OSOBNYM WĄTKU DLA RENDER.COM)
-# =====================================================================
-web_app = Flask(__name__)
+
+# Progi oceny okazji i założenia kosztowe (do dostosowania)
+
+MIN_DISCOUNT_RATIO = float(os.getenv("MIN_DISCOUNT_RATIO", "0.35") or "0.35") # min. 35% poniżej mediany
+
+MIN_ESTIMATED_PROFIT = float(os.getenv("MIN_ESTIMATED_PROFIT", "25.0") or "25.0") # min. 25 PLN szacowanego zysku
+
+SHIPPING_COST = float(os.getenv("SHIPPING_COST", "12.0") or "12.0")
+
+FEE_RATE = float(os.getenv("FEE_RATE", "0.10") or "0.10") # np. 10% prowizji
+
+OTHER_COSTS = float(os.getenv("OTHER_COSTS", "0.0") or "0.0")
 
 
-@web_app.route("/")
-def health_check() -> tuple[str, int]:
-    return "Bot is running", 200
+
+SEEN_LISTINGS_FILE = "seen_listings.json"
+
+
+
+
+
+# --- Serwer Keep-Alive dla Rendera ---
+
+app = Flask(__name__)
+
+
+
+
+
+@app.route("/")
+
+def home() -> tuple[str, int]:
+
+return "Bot is alive", 200
+
+
+
+
+
+@app.route("/health")
+
+def health() -> tuple[str, int]:
+
+return "OK", 200
+
+
+
 
 
 def run_flask_server() -> None:
-    port = int(os.environ.get("PORT", "10000"))
-    logger.info("Uruchamianie serwera Flask keep-alive na porcie %s", port)
-    web_app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+
+app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
 
 
-# =====================================================================
-# DEDUPLIKACJA I POMOCNICZE POBIERANIE DANYCH
-# =====================================================================
-def load_seen_ids() -> set[str]:
-    if not os.path.exists(SEEN_IDS_FILE):
-        return set()
-    try:
-        with open(SEEN_IDS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if isinstance(data, list):
-                return {str(x) for x in data}
-    except Exception as exc:
-        logger.warning("Nie udało się wczytać %s: %s", SEEN_IDS_FILE, exc)
-    return set()
 
 
-def save_seen_ids(seen_ids: set[str]) -> None:
-    try:
-        with open(SEEN_IDS_FILE, "w", encoding="utf-8") as f:
-            json.dump(sorted(seen_ids), f, ensure_ascii=False, indent=2)
-    except Exception as exc:
-        logger.warning("Nie udało się zapisać %s: %s", SEEN_IDS_FILE, exc)
+
+# --- Obsługa deduplikacji ---
+
+def load_seen_listings(filepath: str = SEEN_LISTINGS_FILE) -> set[str]:
+
+if not os.path.exists(filepath):
+
+return set()
+
+try:
+
+with open(filepath, "r", encoding="utf-8") as f:
+
+data = json.load(f)
+
+if isinstance(data, list):
+
+return {str(item) for item in data}
+
+except (OSError, json.JSONDecodeError) as exc:
+
+print(f"[WARN] Nie udało się wczytać {filepath}: {exc}")
+
+return set()
 
 
-def fetch_url_text(url: str, timeout: float = 15.0) -> str:
-    """Pobiera treść z podanego URL przy użyciu curl_cffi."""
-    response = cffi_requests.get(
-        url,
-        impersonate="chrome",
-        timeout=timeout,
-    )
-    response.raise_for_status()
-    return response.text
 
 
-# =====================================================================
-# OCENA OFERTY I SZACOWANIE ZYSKU
-# =====================================================================
-def evaluate_listing(listing: Listing, comparables: list[Comparable]) -> tuple[bool, str]:
-    """
-    Zwraca (czy_alert, tresc_wiadomosci).
-    Odróżnia ceny ofertowe od potwierdzonych cen sprzedaży i traktuje zysk jako szacunek.
-    """
-    same_currency = [c for c in comparables if c.currency == listing.currency]
-    if not same_currency:
-        return False, ""
 
-    sold_only = [c for c in same_currency if c.is_sold]
-    if sold_only:
-        basis_label = "potwierdzone ceny sprzedaży"
-        ref_prices = [c.price for c in sold_only]
-        sold_warning = ""
-    else:
-        basis_label = "ceny ofertowe porównań (brak potwierdzonych sprzedaży)"
-        ref_prices = [c.price for c in same_currency]
-        sold_warning = "\nUwaga: podstawa to ceny ofertowe, nie potwierdzone ceny sprzedaży."
+def save_seen_listings(seen_ids: set[str], filepath: str = SEEN_LISTINGS_FILE) -> None:
 
-    ref_price = round(float(median(ref_prices)), 2)
-    diff_abs = round(ref_price - listing.price, 2)
-    diff_pct = round((diff_abs / ref_price) * 100.0, 2) if ref_price > 0 else 0.0
+try:
 
-    is_deal = diff_pct >= MIN_DISCOUNT_PCT or diff_abs >= MIN_DISCOUNT_ABS
-    if not is_deal:
-        return False, ""
+with open(filepath, "w", encoding="utf-8") as f:
 
-    sample_count = len(ref_prices)
-    confidence = "średnia" if sample_count >= 3 else "niska (mała próbka)"
+json.dump(sorted(seen_ids), f, ensure_ascii=False, indent=2)
 
-    if sample_count < 3:
-        profit_line = "Szacowany zysk netto: niepewny (zbyt mała próbka porównań)"
-    else:
-        fee = round(ref_price * PLATFORM_FEE_RATE, 2)
-        est_profit = round(ref_price - listing.price - SHIPPING_COST - fee - EXTRA_COST, 2)
-        sign = "+" if est_profit >= 0 else ""
-        profit_line = (
-            f"Orientacyjny zysk netto: {sign}{est_profit:.2f} {listing.currency} "
-            f"(założenia: dostawa {SHIPPING_COST:.2f}, prowizja {PLATFORM_FEE_RATE*100:.0f}%, inne {EXTRA_COST:.2f} — nie gwarancja)"
-        )
+except OSError as exc:
 
-    msg = (
-        f"**Potencjalna okazja PS4:** {listing.title}\n"
-        f"Cena oferty: **{listing.price:.2f} {listing.currency}** | Stan: {listing.condition}\n"
-        f"Cena referencyjna (mediana): **{ref_price:.2f} {listing.currency}** "
-        f"(różnica: {diff_abs:+.2f} {listing.currency} / {diff_pct:+.1f}%)\n"
-        f"Źródło porównań: {basis_label} | Próbki: {sample_count} | Pewność: {confidence}\n"
-        f"{profit_line}\n"
-        f"Link: <{listing.url}>"
-        f"{sold_warning}"
-    )
-    return True, msg
+print(f"[WARN] Nie udało się zapisać {filepath}: {exc}")
 
 
-# =====================================================================
-# LOGIKA GŁÓWNA BOTA (DO ROZBUDOWY O DOZWOLONE ŹRÓDŁO)
-# =====================================================================
-async def run_bot_task() -> None:
-    """
-    Miejsce na pobranie ofert z dozwolonego źródła i ocenę cen.
-    Na start używa przykładowych danych testowych, aby zweryfikować przepływ.
-    """
-    seen_ids = load_seen_ids()
-
-    sample_listings = [
-        Listing(
-            listing_id="ps4-demo-1",
-            title="God of War PS4 PL",
-            price=35.0,
-            currency="PLN",
-            url="https://example.invalid/item/ps4-demo-1",
-            condition="bardzo dobry",
-        )
-    ]
-    sample_comparables = [
-        Comparable("God of War PS4", 68.0, "PLN", is_sold=False, age_days=3),
-        Comparable("God of War PS4", 72.0, "PLN", is_sold=False, age_days=5),
-        Comparable("God of War PS4", 70.0, "PLN", is_sold=False, age_days=2),
-    ]
-
-    changed = False
-    for item in sample_listings:
-        if item.listing_id in seen_ids:
-            continue
-        seen_ids.add(item.listing_id)
-        changed = True
-
-        should_alert, message = evaluate_listing(item, sample_comparables)
-        if should_alert:
-            await send_alert(message)
-
-    if changed:
-        save_seen_ids(seen_ids)
 
 
-# =====================================================================
-# KONFIGURACJA KLIENTA DISCORD
-# =====================================================================
+
+# --- Wycena i szacowanie zysku ---
+
+def evaluate_listing(listing: dict[str, Any], comparables: list[float]) -> dict[str, Any] | None:
+
+if not comparables:
+
+return None
+
+
+
+try:
+
+offer_price = float(listing["price"])
+
+except (KeyError, ValueError, TypeError):
+
+return None
+
+
+
+if offer_price <= 0:
+
+return None
+
+
+
+median_price = float(statistics.median(comparables))
+
+if median_price <= 0:
+
+return None
+
+
+
+discount_amount = median_price - offer_price
+
+discount_ratio = discount_amount / median_price
+
+
+
+# Szacowany zysk netto przy sprzedaży po medianie porównań
+
+estimated_fee = median_price * FEE_RATE
+
+estimated_profit = median_price - offer_price - SHIPPING_COST - estimated_fee - OTHER_COSTS
+
+
+
+is_deal = (discount_ratio >= MIN_DISCOUNT_RATIO) and (estimated_profit >= MIN_ESTIMATED_PROFIT)
+
+
+
+return {
+
+"id": str(listing.get("id", "")),
+
+"title": str(listing.get("title", "Bez tytułu")),
+
+"offer_price": offer_price,
+
+"currency": str(listing.get("currency", "PLN")),
+
+"median_price": median_price,
+
+"discount_amount": discount_amount,
+
+"discount_ratio": discount_ratio,
+
+"estimated_profit": estimated_profit,
+
+"url": str(listing.get("url", "")),
+
+"is_deal": is_deal,
+
+}
+
+
+
+
+
+def format_alert_message(eval_data: dict[str, Any]) -> str:
+
+discount_pct = eval_data["discount_ratio"] * 100
+
+currency = eval_data["currency"]
+
+lines = [
+
+f"**Potencjalna okazja:** {eval_data['title']}",
+
+f"• Cena oferty: **{eval_data['offer_price']:.2f} {currency}**",
+
+f"• Mediana porównań: **{eval_data['median_price']:.2f} {currency}**",
+
+f"• Różnica względem mediany: **-{eval_data['discount_amount']:.2f} {currency}** (-{discount_pct:.1f}%)",
+
+f"• Szacowany zysk netto: **{eval_data['estimated_profit']:.2f} {currency}**",
+
+]
+
+if eval_data["url"]:
+
+lines.append(f"• Link: {eval_data['url']}")
+
+return "\n".join(lines)
+
+
+
+
+
+# --- Konfiguracja Discorda ---
+
 intents = discord.Intents.default()
+
 intents.message_content = True
+
+
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-
-async def send_alert(message: str) -> None:
-    if ALERT_CHANNEL_ID <= 0:
-        logger.warning("Nie ustawiono ALERT_CHANNEL_ID — pomijam wysyłkę alertu.")
-        return
-
-    channel = bot.get_channel(ALERT_CHANNEL_ID)
-    if channel is None:
-        try:
-            channel = await bot.fetch_channel(ALERT_CHANNEL_ID)
-        except discord.DiscordException as exc:
-            logger.error("Nie udało się pobrać kanału %s: %s", ALERT_CHANNEL_ID, exc)
-            return
-
-    if hasattr(channel, "send"):
-        await channel.send(message)
+background_task_started = False
 
 
-@tasks.loop(seconds=LOOP_INTERVAL_SECONDS)
+
+
+
+async def run_bot_task() -> None:
+
+seen_ids = load_seen_listings()
+
+# pobieranie z Vinted w osobnym wątku, żeby nie blokować Discorda
+
+listings, comparables_by_key = await asyncio.to_thread(fetch_vinted)
+
+
+
+channel = bot.get_channel(ALERT_CHANNEL_ID) if ALERT_CHANNEL_ID else None
+
+if channel is None and ALERT_CHANNEL_ID:
+
+try:
+
+channel = await bot.fetch_channel(ALERT_CHANNEL_ID)
+
+except discord.DiscordException as exc:
+
+print(f"[ERROR] Nie udało się pobrać kanału {ALERT_CHANNEL_ID}: {exc}")
+
+channel = None
+
+
+
+new_seen_added = False
+
+
+
+for listing in listings:
+
+listing_id = str(listing.get("id", "")).strip()
+
+if not listing_id or listing_id in seen_ids:
+
+continue
+
+
+
+key = str(listing.get("key", "")).strip()
+
+comparables = comparables_by_key.get(key, [])
+
+evaluation = evaluate_listing(listing, comparables)
+
+
+
+if evaluation and evaluation["is_deal"]:
+
+if channel is not None:
+
+try:
+
+await channel.send(format_alert_message(evaluation))
+
+seen_ids.add(listing_id)
+
+new_seen_added = True
+
+except discord.DiscordException as exc:
+
+print(f"[ERROR] Błąd wysyłania alertu dla {listing_id}: {exc}")
+
+else:
+
+print(f"[WARN] Brak poprawnego ALERT_CHANNEL_ID — pominięto wysyłkę dla {listing_id}")
+
+else:
+
+# Oznaczamy jako przejrzane, żeby nie przeliczać w kółko nieokazyjnych ofert
+
+seen_ids.add(listing_id)
+
+new_seen_added = True
+
+
+
+if new_seen_added:
+
+save_seen_listings(seen_ids)
+
+
+
+
+
 async def background_worker() -> None:
-    try:
-        await run_bot_task()
-    except Exception as exc:
-        logger.exception("Błąd w zadaniu w tle: %s", exc)
+
+await bot.wait_until_ready()
+
+print(f"[INFO] Background worker uruchomiony. Interwał: {LOOP_INTERVAL_SECONDS}s")
+
+while not bot.is_closed():
+
+try:
+
+await run_bot_task()
+
+except Exception as exc:
+
+print(f"[ERROR] Nieoczekiwany błąd w run_bot_task: {exc}")
+
+await asyncio.sleep(LOOP_INTERVAL_SECONDS)
 
 
-@background_worker.before_loop
-async def before_background_worker() -> None:
-    await bot.wait_until_ready()
+
 
 
 @bot.event
+
 async def on_ready() -> None:
-    logger.info("Zalogowano jako %s (ID: %s)", bot.user, bot.user.id if bot.user else "unknown")
-    if not background_worker.is_running():
-        background_worker.start()
+
+global background_task_started
+
+print(f"[INFO] Zalogowano jako {bot.user} (ID: {bot.user.id if bot.user else 'unknown'})")
+
+if not background_task_started:
+
+background_task_started = True
+
+bot.loop.create_task(background_worker())
+
+
+
 
 
 @bot.command(name="status")
+
 async def status_command(ctx: commands.Context) -> None:
-    await ctx.send(
-        f"Bot aktywny. Kanał alertów: `{ALERT_CHANNEL_ID}`, interwał: `{LOOP_INTERVAL_SECONDS}s`."
-    )
+
+seen_count = len(load_seen_listings())
+
+await ctx.send(
+
+f"Bot działa | Kanał alertów: {ALERT_CHANNEL_ID} | "
+
+f"Interwał: {LOOP_INTERVAL_SECONDS}s | Zapamiętane ID: {seen_count}"
+
+)
+
+
+
 
 
 def main() -> None:
-    token = os.environ.get("DISCORD_TOKEN", "").strip()
-    if not token:
-        raise RuntimeError("Brak wymaganej zmiennej środowiskowej DISCORD_TOKEN.")
 
-    flask_thread = threading.Thread(target=run_flask_server, name="flask-keep-alive", daemon=True)
-    flask_thread.start()
+if not DISCORD_TOKEN:
 
-    bot.run(token, log_handler=None)
+raise RuntimeError("Brak zmiennej środowiskowej DISCORD_TOKEN.")
+
+
+
+flask_thread = threading.Thread(target=run_flask_server, daemon=True)
+
+flask_thread.start()
+
+
+
+bot.run(DISCORD_TOKEN)
+
+
+
 
 
 if __name__ == "__main__":
-    main()
+
+main 
+
