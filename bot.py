@@ -17,12 +17,8 @@ ALERT_CHANNEL_ID = int(os.getenv("ALERT_CHANNEL_ID", "0") or "0")
 LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "100") or "100")
 PORT = int(os.getenv("PORT", "10000") or "10000")
 
-# Progi oceny okazji i założenia kosztowe (do dostosowania)
-MIN_DISCOUNT_RATIO = float(os.getenv("MIN_DISCOUNT_RATIO", "0.35") or "0.35")  # min. 35% poniżej mediany
-MIN_ESTIMATED_PROFIT = float(os.getenv("MIN_ESTIMATED_PROFIT", "25.0") or "25.0")  # min. 25 PLN szacowanego zysku
-SHIPPING_COST = float(os.getenv("SHIPPING_COST", "12.0") or "12.0")
-FEE_RATE = float(os.getenv("FEE_RATE", "0.10") or "0.10")  # np. 10% prowizji
-OTHER_COSTS = float(os.getenv("OTHER_COSTS", "0.0") or "0.0")
+# Próg okazji (koszty ochrony i wysyłki liczy vinted.py)
+MIN_DISCOUNT_RATIO = float(os.getenv("MIN_DISCOUNT_RATIO", "0.30") or "0.30")  # min. 30% poniżej mediany
 
 SEEN_LISTINGS_FILE = "seen_listings.json"
 
@@ -84,24 +80,22 @@ def evaluate_listing(listing: dict[str, Any], comparables: list[float]) -> dict[
     if median_price <= 0:
         return None
 
-    discount_amount = median_price - offer_price
+    # Porównujemy łączny koszt (cena + ochrona + wysyłka) z medianą łącznych kosztów innych ofert
+    total_cost = float(listing.get("total_cost", offer_price))
+    discount_amount = median_price - total_cost
     discount_ratio = discount_amount / median_price
 
-    # Szacowany zysk netto przy sprzedaży po medianie porównań
-    estimated_fee = median_price * FEE_RATE
-    estimated_profit = median_price - offer_price - SHIPPING_COST - estimated_fee - OTHER_COSTS
-
-    is_deal = (discount_ratio >= MIN_DISCOUNT_RATIO) and (estimated_profit >= MIN_ESTIMATED_PROFIT)
+    is_deal = discount_ratio >= MIN_DISCOUNT_RATIO
 
     return {
         "id": str(listing.get("id", "")),
         "title": str(listing.get("title", "Bez tytułu")),
         "offer_price": offer_price,
+        "total_cost": total_cost,
         "currency": str(listing.get("currency", "PLN")),
         "median_price": median_price,
         "discount_amount": discount_amount,
         "discount_ratio": discount_ratio,
-        "estimated_profit": estimated_profit,
         "url": str(listing.get("url", "")),
         "is_deal": is_deal,
     }
@@ -113,9 +107,9 @@ def format_alert_message(eval_data: dict[str, Any]) -> str:
     lines = [
         f"**Potencjalna okazja:** {eval_data['title']}",
         f"• Cena oferty: **{eval_data['offer_price']:.2f} {currency}**",
-        f"• Mediana porównań: **{eval_data['median_price']:.2f} {currency}**",
-        f"• Różnica względem mediany: **-{eval_data['discount_amount']:.2f} {currency}** (-{discount_pct:.1f}%)",
-        f"• Szacowany zysk netto: **{eval_data['estimated_profit']:.2f} {currency}**",
+        f"• Razem z ochroną i wysyłką: **{eval_data['total_cost']:.2f} {currency}**",
+        f"• Typowy koszt innych ofert (mediana, też z ochroną i wysyłką): **{eval_data['median_price']:.2f} {currency}**",
+        f"• Taniej o: **{eval_data['discount_amount']:.2f} {currency}** (-{discount_pct:.0f}%)",
     ]
     if eval_data["url"]:
         lines.append(f"• Link: {eval_data['url']}")
