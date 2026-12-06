@@ -11,9 +11,11 @@ API_URL = "https://api.vinted.pl/svc-catalogue/items"  # od września 2026 (star
 # Klucz musi być unikalny, bo po nim liczona jest mediana cen.
 SEARCHES: dict[str, str] = {
     "god_of_war_ps4": "god of war ps4",
-    "bloodborne_ps4": "bloodborne ps4",
+    "Gta_5_ps4": "Gta 5 ps4",
     "the_last_of_us_ps4": "the last of us ps4",
     "spider_man_ps4": "spider-man ps4",
+    "Wiedźmin_3_ps4": "Wiedźmin 3 ps 4"
+    "Red_dead_redemption_2_ps4":"Red dead redemption 2 ps4"
 }
 
 # Koszt dla kupującego = cena + ochrona kupujących + wysyłka.
