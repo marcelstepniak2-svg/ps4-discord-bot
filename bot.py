@@ -7,14 +7,17 @@ from typing import Any
 
 import discord
 from discord.ext import commands
-from flask import Flask
+try:
+    from flask import Flask
+except ImportError:  # na odbiorniku/Raspberry Pi Flask nie jest potrzebny
+    Flask = None
 
 from vinted import fetch_vinted
 
 # --- Konfiguracja ze zmiennych środowiskowych ---
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 ALERT_CHANNEL_ID = int(os.getenv("ALERT_CHANNEL_ID", "0") or "0")
-LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "100") or "100")
+LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "300") or "300")
 PORT = int(os.getenv("PORT", "10000") or "10000")
 
 # Próg okazji (koszty ochrony i wysyłki liczy vinted.py)
@@ -24,20 +27,23 @@ SEEN_LISTINGS_FILE = "seen_listings.json"
 
 
 # --- Serwer Keep-Alive dla Rendera ---
-app = Flask(__name__)
+app = Flask(__name__) if Flask else None
 
 
-@app.route("/")
-def home() -> tuple[str, int]:
-    return "Bot is alive", 200
+if app is not None:
+    @app.route("/")
+    def home() -> tuple[str, int]:
+        return "Bot is alive", 200
 
 
-@app.route("/health")
-def health() -> tuple[str, int]:
-    return "OK", 200
+    @app.route("/health")
+    def health() -> tuple[str, int]:
+        return "OK", 200
 
 
 def run_flask_server() -> None:
+    if app is None:
+        return
     app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
 
 
