@@ -5,7 +5,7 @@ from typing import Any
 import requests
 
 BASE_URL = "https://www.vinted.pl"
-API_URL = f"{BASE_URL}/api/v2/catalog/items"
+API_URL = "https://api.vinted.pl/svc-catalogue/items"  # od września 2026 (stary /api/v2/catalog/items zwraca 404)
 
 # klucz gry -> zapytanie wyszukiwania na Vinted
 # Klucz musi być unikalny, bo po nim liczona jest mediana cen.
@@ -47,15 +47,28 @@ def _median(values: list[float]) -> float:
 def _new_session() -> requests.Session:
     s = requests.Session()
     s.headers.update(HEADERS)
-    # pierwsze wejście na stronę ustawia ciasteczka sesji potrzebne do API
-    s.get(BASE_URL, timeout=15)
+    s.headers.update({"Origin": BASE_URL, "Referer": BASE_URL + "/"})
+    # Strona główna wydaje anonimowy token w ciasteczku access_token_web.
+    # Nowe API wymaga go w nagłówku Authorization (konto ani klucz nie są potrzebne).
+    s.head(BASE_URL, timeout=15)
+    token = s.cookies.get("access_token_web")
+    if not token:
+        s.get(BASE_URL, timeout=15)
+        token = s.cookies.get("access_token_web")
+    if token:
+        s.headers["Authorization"] = f"Bearer {token}"
+    else:
+        print("[WARN] Vinted nie wydał tokenu (access_token_web).")
     return s
 
 
 def _parse_price(raw: Any) -> float | None:
     try:
         if isinstance(raw, dict):
-            return float(raw.get("amount"))
+            raw = raw.get("amount", raw.get("value"))
+        if isinstance(raw, str):
+            cleaned = "".join(ch for ch in raw if ch.isdigit() or ch in ",.").replace(",", ".")
+            return float(cleaned)
         return float(raw)
     except (TypeError, ValueError):
         return None
@@ -80,8 +93,20 @@ def _price_with_protection(it: dict[str, Any], price: float) -> float:
     return price + PROTECTION_FIXED + price * PROTECTION_RATE
 
 
+_debug_done = False
+
+
+def _full_url(raw: Any, item_id: str) -> str:
+    if isinstance(raw, str) and raw.startswith("http"):
+        return raw
+    if isinstance(raw, str) and raw.startswith("/"):
+        return BASE_URL + raw
+    return f"{BASE_URL}/items/{item_id}"
+
+
 def _search(session: requests.Session, query: str) -> list[dict[str, Any]] | None:
-    params = {
+    global _debug_done
+    params: dict[str, Any] = {
         "search_text": query,
         "order": "newest_first",
         "per_page": PER_PAGE,
@@ -89,16 +114,32 @@ def _search(session: requests.Session, query: str) -> list[dict[str, Any]] | Non
     }
     if MAX_PRICE:
         params["price_to"] = MAX_PRICE
+    # nowe API odrzuca puste parametry (400), więc nic pustego nie wysyłamy
+    params = {k: v for k, v in params.items() if v not in (None, "")}
 
     r = session.get(API_URL, params=params, timeout=15)
-    if r.status_code != 200:
-        print(f"[WARN] Vinted zwrócił {r.status_code} dla '{query}'")
+    if r.status_code in (401, 403):
+        print(f"[WARN] Vinted zwrócił {r.status_code} dla '{query}' (token?)")
         return None
+    if r.status_code != 200:
+        print(f"[WARN] Vinted zwrócił {r.status_code} dla '{query}': {r.text[:150]!r}")
+        return []
     try:
-        return r.json().get("items", [])
+        data = r.json()
     except ValueError:
         print(f"[WARN] Vinted zwrócił nie-JSON dla '{query}'")
-        return None
+        return []
+    items = data.get("items") if isinstance(data, dict) else None
+    if items is None and isinstance(data, dict):
+        items = data.get("data") or data.get("results")
+    if not _debug_done:
+        _debug_done = True
+        keys = sorted(data.keys()) if isinstance(data, dict) else type(data).__name__
+        print(f"[DEBUG] Klucze odpowiedzi: {keys}")
+        if items:
+            print(f"[DEBUG] Pola pierwszej oferty: {sorted(items[0].keys())}")
+            print(f"[DEBUG] Pierwsza oferta (skrót): {str(items[0])[:400]}")
+    return items or []
 
 
 def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
@@ -130,6 +171,8 @@ def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
         prices: list[float] = []
         for it in items:
             price = _parse_price(it.get("price"))
+            if price is None:
+                price = _parse_price(it.get("price_numeric"))
             if price is None or price <= 0:
                 continue
             item_id = str(it.get("id", "")).strip()
@@ -146,7 +189,7 @@ def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
                     "price": price,
                     "total_cost": total_cost,
                     "currency": "PLN",
-                    "url": it.get("url") or f"{BASE_URL}/items/{item_id}",
+                    "url": _full_url(it.get("url") or it.get("path"), item_id),
                 }
             )
 
