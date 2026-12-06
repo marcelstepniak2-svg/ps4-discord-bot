@@ -16,6 +16,7 @@ SEARCHES: dict[str, str] = {
     "spider_man_ps4": "spider-man ps4",
     "Wiedźmin_3_ps4": "Wiedźmin 3 ps 4",
     "Red_dead_redemption_2_ps4":"Red dead redemption 2 ps4",
+    "god_of_war_ragnarok_ps4": "god of war ragnarok ps4",
 }
 
 # Koszt dla kupującego = cena + ochrona kupujących + wysyłka.
