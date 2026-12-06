@@ -21,7 +21,7 @@ DISCORD_API = "https://discord.com/api/v10"
 COMMAND_POLL_SECONDS = 10  # jak często bot sprawdza komendę !status
 GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
 GATEWAY_URL = os.getenv("GATEWAY_URL", "wss://gateway.discord.gg/?v=10&encoding=json")
-LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "300") or "300")
+LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "60") or "60")
 MIN_DISCOUNT_RATIO = float(os.getenv("MIN_DISCOUNT_RATIO", "0.30") or "0.30")  # min. 30% taniej niż mediana
 
 SEEN_LISTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_listings.json")
