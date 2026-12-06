@@ -1,5 +1,4 @@
 import os
-import statistics
 import time
 from typing import Any
 
@@ -37,6 +36,12 @@ HEADERS = {
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "pl-PL,pl;q=0.9,en;q=0.8",
 }
+
+
+def _median(values: list[float]) -> float:
+    v = sorted(values)
+    n = len(v)
+    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
 
 
 def _new_session() -> requests.Session:
@@ -158,6 +163,6 @@ if __name__ == "__main__":
     # szybki test z konsoli: python vinted.py
     ls, comps = fetch_vinted()
     for k, v in comps.items():
-        print(k, "mediana:", statistics.median(v), "ofert:", len(v))
+        print(k, "mediana:", _median(v), "ofert:", len(v))
     for l in ls[:5]:
         print(l)
