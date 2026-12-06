@@ -2,6 +2,8 @@
 Wymaga tylko biblioteki requests. Ustaw zmienną DISCORD_WEBHOOK_URL."""
 import json
 import os
+import random
+import threading
 import time
 from typing import Any
 
@@ -17,6 +19,8 @@ ALERT_CHANNEL_ID = os.getenv("ALERT_CHANNEL_ID", "").strip()
 USE_BOT = bool(DISCORD_TOKEN and ALERT_CHANNEL_ID)
 DISCORD_API = "https://discord.com/api/v10"
 COMMAND_POLL_SECONDS = 10  # jak często bot sprawdza komendę !status
+GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
+GATEWAY_URL = os.getenv("GATEWAY_URL", "wss://gateway.discord.gg/?v=10&encoding=json")
 LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "300") or "300")
 MIN_DISCOUNT_RATIO = float(os.getenv("MIN_DISCOUNT_RATIO", "0.30") or "0.30")  # min. 30% taniej niż mediana
 
@@ -140,6 +144,81 @@ def send_alert(text: str) -> bool:
     return False
 
 
+# --- Status "online" na Discordzie (połączenie z bramą, wymaga aiohttp) ---
+_FATAL_CLOSE_CODES = {4004, 4010, 4011, 4012, 4013, 4014}
+
+
+def _gateway_thread() -> None:
+    """Trzyma połączenie z Discordem, żeby bot świecił jako online. Nic poza tym nie robi."""
+    import asyncio
+
+    try:
+        import aiohttp
+    except ImportError:
+        print("[WARN] Brak aiohttp: bot będzie wysyłał alerty, ale zostanie szary (offline).")
+        return
+
+    async def run() -> None:
+        backoff = 5
+        while True:
+            hb_task = None
+            fatal = False
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.ws_connect(GATEWAY_URL) as ws:
+                        state = {"seq": None}
+
+                        async def heartbeat(interval_ms: float) -> None:
+                            await asyncio.sleep(interval_ms / 1000 * random.random())
+                            while True:
+                                await ws.send_json({"op": 1, "d": state["seq"]})
+                                await asyncio.sleep(interval_ms / 1000)
+
+                        async for msg in ws:
+                            if msg.type != aiohttp.WSMsgType.TEXT:
+                                break
+                            data = json.loads(msg.data)
+                            if data.get("s") is not None:
+                                state["seq"] = data["s"]
+                            op = data.get("op")
+                            if op == 10:
+                                hb_task = asyncio.create_task(heartbeat(data["d"]["heartbeat_interval"]))
+                                await ws.send_json({
+                                    "op": 2,
+                                    "d": {
+                                        "token": DISCORD_TOKEN,
+                                        "intents": 0,
+                                        "properties": {"os": "linux", "browser": "ps4-vinted", "device": "ps4-vinted"},
+                                        "presence": {
+                                            "status": "online",
+                                            "afk": False,
+                                            "activities": [{"name": "okazje na Vinted", "type": 3}],
+                                        },
+                                    },
+                                })
+                            elif op == 1:
+                                await ws.send_json({"op": 1, "d": state["seq"]})
+                            elif op in (7, 9):
+                                break
+                            elif op == 0 and data.get("t") == "READY":
+                                backoff = 5
+                                print("[INFO] Bot jest online na Discordzie.", flush=True)
+                        if ws.close_code in _FATAL_CLOSE_CODES:
+                            print(f"[ERROR] Discord odrzucił logowanie bota (kod {ws.close_code}). Sprawdź DISCORD_TOKEN.")
+                            fatal = True
+            except Exception as exc:
+                print(f"[WARN] Połączenie statusu przerwane: {exc}", flush=True)
+            finally:
+                if hb_task:
+                    hb_task.cancel()
+            if fatal:
+                return
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 300)
+
+    asyncio.run(run())
+
+
 # --- Komenda !status (tylko w trybie bota) ---
 _last_msg_id: str | None = None
 _warned_content = False
@@ -179,6 +258,68 @@ def poll_commands() -> None:
             )
 
 
+# --- Zielona kropka: utrzymywanie połączenia z Discordem (Gateway) ---
+def _presence_thread() -> None:
+    """Trzyma bota jako 'online' w Discordzie. Używa aiohttp, który jest na odbiorniku.
+    Jeśli coś tu zawiedzie, reszta bota (alerty, !status) działa dalej."""
+    try:
+        import asyncio
+        import random
+        import aiohttp
+    except ImportError as exc:
+        print(f"[WARN] Brak modułu ({exc}): bot nie będzie świecił jako online, ale alerty działają.")
+        return
+
+    async def session_loop() -> None:
+        while True:
+            beat_task = None
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.ws_connect(GATEWAY_URL) as ws:
+                        hello = await ws.receive_json()
+                        interval = hello["d"]["heartbeat_interval"] / 1000
+                        seq: dict = {"s": None}
+
+                        async def beat() -> None:
+                            await asyncio.sleep(interval * random.random())
+                            while True:
+                                await ws.send_json({"op": 1, "d": seq["s"]})
+                                await asyncio.sleep(interval)
+
+                        beat_task = asyncio.ensure_future(beat())
+                        await ws.send_json({"op": 2, "d": {
+                            "token": DISCORD_TOKEN,
+                            "intents": 0,
+                            "properties": {"os": "linux", "browser": "ps4-vinted", "device": "ps4-vinted"},
+                            "presence": {"status": "online", "afk": False,
+                                         "activities": [{"name": "okazje na Vinted", "type": 3}]},
+                        }})
+                        async for msg in ws:
+                            if msg.type != aiohttp.WSMsgType.TEXT:
+                                break
+                            data = json.loads(msg.data)
+                            if data.get("s") is not None:
+                                seq["s"] = data["s"]
+                            op = data.get("op")
+                            if op == 1:
+                                await ws.send_json({"op": 1, "d": seq["s"]})
+                            elif op in (7, 9):  # Discord prosi o ponowne połączenie
+                                break
+                            elif op == 0 and data.get("t") == "READY":
+                                print("[INFO] Bot online w Discordzie (zielona kropka).", flush=True)
+            except Exception as exc:
+                print(f"[WARN] Połączenie z Discordem przerwane: {exc}", flush=True)
+            finally:
+                if beat_task is not None:
+                    beat_task.cancel()
+            await asyncio.sleep(15)  # krótka przerwa przed ponownym połączeniem
+
+    try:
+        asyncio.run(session_loop())
+    except Exception as exc:
+        print(f"[WARN] Wątek połączenia zatrzymany: {exc}", flush=True)
+
+
 def run_once() -> None:
     seen_ids = load_seen_listings()
     listings, comparables_by_key = fetch_vinted()
@@ -211,6 +352,11 @@ def main() -> None:
         raise RuntimeError("Ustaw DISCORD_TOKEN i ALERT_CHANNEL_ID (tryb bota) albo DISCORD_WEBHOOK_URL.")
     mode = "bot (token)" if USE_BOT else "webhook"
     print(f"[INFO] Bot uruchomiony, tryb: {mode}. Interwał: {LOOP_INTERVAL_SECONDS}s", flush=True)
+    if USE_BOT:
+        threading.Thread(target=_gateway_thread, daemon=True).start()
+    if USE_BOT:
+        import threading
+        threading.Thread(target=_presence_thread, daemon=True).start()
     next_run = 0.0
     while True:
         if time.time() >= next_run:
