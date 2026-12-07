@@ -19,8 +19,11 @@ SEARCHES: dict[str, str] = {
     "gry_ps4":"gry ps4",
     "Oryginalny_kontroler_ps4":"orginalny kontroler ps4",
     "gry_ps4_likwidacja_kolekcji":"gry ps4 likwidacja kolekcji",
-    "Iphone_13":"Iphone 13",
-    "Iphone_12":"Iphone 12",
+    "Iphone_13_128":"Iphone 13 128gb",
+    "iphone_12_128": "iphone 12 128gb",
+    "iphone_12_black": "iphone 12 czarny",
+    "iphone_12_blue": "iphone 12 niebieski",
+    "iphone_12_white": "iphone 12 biały",
 }
 
 # Koszt dla kupującego = cena + ochrona kupujących + wysyłka.
