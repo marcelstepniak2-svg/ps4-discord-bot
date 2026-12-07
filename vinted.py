@@ -10,7 +10,6 @@ API_URL = "https://api.vinted.pl/svc-catalogue/items"  # od września 2026 (star
 # klucz gry -> zapytanie wyszukiwania na Vinted
 # Klucz musi być unikalny, bo po nim liczona jest mediana cen.
 SEARCHES: dict[str, str] = {
-    "god_of_war_ps4": "god of war ps4",
     "Gta_5_ps4": "Gta 5 ps4",
     "the_last_of_us_ps4": "the last of us ps4",
     "spider_man_ps4": "spider-man ps4",
