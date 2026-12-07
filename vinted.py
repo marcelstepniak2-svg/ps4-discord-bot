@@ -277,6 +277,20 @@ def seller_currency(item_id: str) -> str | None:
 def _shipping_from_html(html: str) -> tuple[float | None, list[str]]:
     """Szuka ceny wysyłki w kodzie strony ogłoszenia. Zwraca (najniższa znaleziona, fragmenty do diagnostyki)."""
     t = html.replace('\\"', '"').replace("\\u0022", '"').replace("\\/", "/")
+    # Dokładny format strony ogłoszenia Vinted (potwierdzony na prawdziwym ogłoszeniu):
+    # "shipping":{"type":"shipping","originalPrice":{"amount":"14.4",...},"finalPrice":{"amount":"14.4",...},"isFree":false,...}
+    exact: list[float] = []
+    for m in re.finditer(r'"shipping"\s*:\s*\{"type"\s*:\s*"shipping"', t):
+        window = t[m.start(): m.start() + 600]
+        if re.search(r'"isFree"\s*:\s*true', window):
+            exact.append(0.0)
+            continue
+        pm = re.search(r'"finalPrice"\s*:\s*\{[^{}]*?"amount"\s*:\s*"?(\d+(?:[.,]\d+)?)', window)
+        if pm:
+            exact.append(float(pm.group(1).replace(",", ".")))
+    snippets0: list[str] = []
+    if exact:
+        return min(exact), snippets0
     patterns = [
         # "shipping_price": {"amount": "7.99", ...}
         r'"[A-Za-z_]*[Ss]hipp?ing[A-Za-z_]*"\s*:\s*\{[^{}]{0,200}?"(?:amount|value)"\s*:\s*"?(\d+(?:[.,]\d+)?)',
