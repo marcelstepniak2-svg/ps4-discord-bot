@@ -9,7 +9,7 @@ from typing import Any
 
 import requests
 
-from vinted import fetch_vinted
+from vinted import fetch_shipping, fetch_vinted
 
 # --- Konfiguracja ze zmiennych środowiskowych ---
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
@@ -21,8 +21,13 @@ DISCORD_API = "https://discord.com/api/v10"
 COMMAND_POLL_SECONDS = 10  # jak często bot sprawdza komendę !status
 GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
 GATEWAY_URL = os.getenv("GATEWAY_URL", "wss://gateway.discord.gg/?v=10&encoding=json")
-LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "60") or "60")
+LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "300") or "300")
 MIN_DISCOUNT_RATIO = float(os.getenv("MIN_DISCOUNT_RATIO", "0.30") or "0.30")  # min. 30% taniej niż mediana
+MIN_PROFIT = float(os.getenv("MIN_PROFIT", "15") or "15")  # min. zysk (zł) po odliczeniu ochrony i wysyłki
+SHIPPING_MIN = float(os.getenv("SHIPPING_MIN", "5") or "5")  # wstępna, optymistyczna wysyłka przy pierwszej ocenie
+SHIPPING_ASSUMED = float(os.getenv("SHIPPING_ASSUMED", "15") or "15")  # gdy nie da się odczytać prawdziwej
+MAX_DETAIL_PER_RUN = int(os.getenv("MAX_DETAIL_PER_RUN", "8") or "8")  # ile stron ogłoszeń na przebieg
+DETAIL_PAUSE = float(os.getenv("DETAIL_PAUSE", "2") or "2")  # sekundy przerwy między stronami ogłoszeń
 
 SEEN_LISTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_listings.json")
 
@@ -56,7 +61,11 @@ def save_seen_listings(seen_ids: set[str], filepath: str = SEEN_LISTINGS_FILE) -
 
 
 # --- Wycena i szacowanie zysku ---
-def evaluate_listing(listing: dict[str, Any], comparables: list[float]) -> dict[str, Any] | None:
+def evaluate_listing(
+    listing: dict[str, Any], comparables: list[float], shipping: float | None = None
+) -> dict[str, Any] | None:
+    """Zysk = mediana cen innych ofert (tyle weźmiesz przy odsprzedaży)
+    minus to, co płacisz: cena + ochrona kupujących + wysyłka."""
     if not comparables:
         return None
 
@@ -64,7 +73,6 @@ def evaluate_listing(listing: dict[str, Any], comparables: list[float]) -> dict[
         offer_price = float(listing["price"])
     except (KeyError, ValueError, TypeError):
         return None
-
     if offer_price <= 0:
         return None
 
@@ -72,21 +80,25 @@ def evaluate_listing(listing: dict[str, Any], comparables: list[float]) -> dict[
     if median_price <= 0:
         return None
 
-    # Porównujemy łączny koszt (cena + ochrona + wysyłka) z medianą łącznych kosztów innych ofert
-    total_cost = float(listing.get("total_cost", offer_price))
-    discount_amount = median_price - total_cost
-    discount_ratio = discount_amount / median_price
+    protected = float(listing.get("protected") or offer_price)  # cena z ochroną kupujących
+    ship = SHIPPING_MIN if shipping is None else float(shipping)
+    total_cost = protected + ship
+    profit = median_price - total_cost
+    discount_ratio = (median_price - offer_price) / median_price
 
-    is_deal = discount_ratio >= MIN_DISCOUNT_RATIO
+    is_deal = discount_ratio >= MIN_DISCOUNT_RATIO and profit >= MIN_PROFIT
 
     return {
         "id": str(listing.get("id", "")),
         "title": str(listing.get("title", "Bez tytułu")),
         "offer_price": offer_price,
+        "protected": protected,
+        "shipping": ship,
+        "shipping_exact": False,
         "total_cost": total_cost,
         "currency": str(listing.get("currency", "PLN")),
         "median_price": median_price,
-        "discount_amount": discount_amount,
+        "profit": profit,
         "discount_ratio": discount_ratio,
         "url": str(listing.get("url", "")),
         "is_deal": is_deal,
@@ -94,14 +106,15 @@ def evaluate_listing(listing: dict[str, Any], comparables: list[float]) -> dict[
 
 
 def format_alert_message(eval_data: dict[str, Any]) -> str:
-    discount_pct = eval_data["discount_ratio"] * 100
-    currency = eval_data["currency"]
+    cur = eval_data["currency"]
+    ship_note = "z ogłoszenia" if eval_data["shipping_exact"] else "NIE UDAŁO SIĘ ODCZYTAĆ, zakładam"
     lines = [
         f"**Potencjalna okazja:** {eval_data['title']}",
-        f"• Cena oferty: **{eval_data['offer_price']:.2f} {currency}**",
-        f"• Razem z ochroną i wysyłką: **{eval_data['total_cost']:.2f} {currency}**",
-        f"• Typowy koszt innych ofert (mediana, też z ochroną i wysyłką): **{eval_data['median_price']:.2f} {currency}**",
-        f"• Taniej o: **{eval_data['discount_amount']:.2f} {currency}** (-{discount_pct:.0f}%)",
+        f"• Cena oferty: **{eval_data['offer_price']:.2f} {cur}** (z ochroną: {eval_data['protected']:.2f} {cur})",
+        f"• Wysyłka ({ship_note}): **{eval_data['shipping']:.2f} {cur}**",
+        f"• Razem płacisz: **{eval_data['total_cost']:.2f} {cur}**",
+        f"• Mediana cen innych ofert: **{eval_data['median_price']:.2f} {cur}**",
+        f"• Szacowany zysk po odsprzedaży za medianę: **{eval_data['profit']:.2f} {cur}** (-{eval_data['discount_ratio'] * 100:.0f}% względem mediany)",
     ]
     if eval_data["url"]:
         lines.append(f"• Link: {eval_data['url']}")
@@ -325,6 +338,7 @@ def run_once() -> None:
     listings, comparables_by_key = fetch_vinted()
     LAST_RUN.update({"time": time.strftime("%H:%M:%S"), "offers": len(listings), "seen": len(seen_ids)})
     changed = False
+    details_used = 0
 
     for listing in listings:
         listing_id = str(listing.get("id", "")).strip()
@@ -333,10 +347,33 @@ def run_once() -> None:
             continue
 
         key = str(listing.get("key", "")).strip()
-        evaluation = evaluate_listing(listing, comparables_by_key.get(key, []))
+        comps = comparables_by_key.get(key, [])
+
+        # Etap 1: szybka ocena z optymistyczną wysyłką (tanio, bez wchodzenia na stronę ogłoszenia)
+        evaluation = evaluate_listing(listing, comps)
 
         if evaluation and evaluation["is_deal"]:
-            if send_alert(format_alert_message(evaluation)):
+            if details_used >= MAX_DETAIL_PER_RUN:
+                continue  # za dużo kandydatów naraz: sprawdzimy w następnym przebiegu
+            details_used += 1
+            time.sleep(DETAIL_PAUSE)
+
+            # Etap 2: prawdziwa cena wysyłki ze strony ogłoszenia
+            exact = fetch_shipping(listing_id)
+            if exact is not None:
+                evaluation = evaluate_listing(listing, comps, exact)
+                evaluation["shipping_exact"] = True
+            else:
+                evaluation = evaluate_listing(listing, comps, SHIPPING_ASSUMED)
+                evaluation["shipping_exact"] = False
+
+            if evaluation["is_deal"]:
+                if send_alert(format_alert_message(evaluation)):
+                    seen_ids.update({listing_id, sig} - {""})
+                    changed = True
+            else:
+                print(f"[INFO] {listing_id}: po doliczeniu wysyłki ({evaluation['shipping']:.2f} zł) zysk "
+                      f"{evaluation['profit']:.2f} zł: pomijam.")
                 seen_ids.update({listing_id, sig} - {""})
                 changed = True
         else:
@@ -354,9 +391,6 @@ def main() -> None:
     print(f"[INFO] Bot uruchomiony, tryb: {mode}. Interwał: {LOOP_INTERVAL_SECONDS}s", flush=True)
     if USE_BOT:
         threading.Thread(target=_gateway_thread, daemon=True).start()
-    if USE_BOT:
-        import threading
-        threading.Thread(target=_presence_thread, daemon=True).start()
     next_run = 0.0
     while True:
         if time.time() >= next_run:
