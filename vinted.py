@@ -23,12 +23,12 @@ PHONE = {"min_price": 300, "max_price": 2500, "exclude": PHONE_EXCLUDE}
 #   "strict": False = nie wymagaj nazwy z zapytania w tytule, "must": lista słów, które muszą być w tytule.
 # Klucz musi być unikalny, bo po nim liczona jest mediana cen.
 SEARCHES: dict[str, Any] = {
-    "Gta_5_ps4": "Gta 5 ps4",
-    "the_last_of_us_ps4": "the last of us ps4",
-    "spider_man_ps4": "spider-man ps4",
-    "Wiedźmin_3_ps4": "Wiedźmin 3 ps 4",
-    "Red_dead_redemption_2_ps4": "Red dead redemption 2 ps4",
-    "god_of_war_ragnarok_ps4": "god of war ragnarok ps4",
+    "Gta_5_ps4": {"q": "Gta 5 ps4", "must": ["gta|grand theft auto", "gta5|5|v|five"]},
+    "the_last_of_us_ps4": {"q": "the last of us ps4", "must": ["last of us|tlou"]},
+    "spider_man_ps4": {"q": "spider-man ps4", "must": ["spider"]},
+    "Wiedźmin_3_ps4": {"q": "Wiedźmin 3 ps 4", "must": ["wiedzmin|witcher", "wiedzmin3|witcher3|3|iii"]},
+    "Red_dead_redemption_2_ps4": {"q": "Red dead redemption 2 ps4", "must": ["red dead|rdr", "rdr2|2|ii"]},
+    "god_of_war_ragnarok_ps4": {"q": "god of war ragnarok ps4", "must": ["ragnar"]},
     "gry_ps4": {"q": "gry ps4", "strict": False},
     "Oryginalny_kontroler_ps4": {"q": "oryginalny kontroler ps4", "strict": False},
     "gry_ps4_likwidacja_kolekcji": {"q": "gry ps4 likwidacja kolekcji", "strict": False},
@@ -82,6 +82,21 @@ def _norm(text: str) -> str:
     return re.sub(r"(\d)\s+gb\b", r"\1gb", t)  # "128 GB" = "128gb"
 
 
+def _has(t: str, token: str) -> bool:
+    """Czy znormalizowany tytuł zawiera token. Alternatywy rozdziel kreską: "5|v|gta5".
+    Krótkie (1-2 znaki) muszą stać jako osobne słowo, dłuższe mogą być fragmentem."""
+    for alt in _norm(token).split("|"):
+        alt = alt.strip()
+        if not alt:
+            continue
+        if len(alt) <= 2:
+            if re.search(r"(?<![a-z0-9])" + re.escape(alt) + r"(?![a-z0-9])", t):
+                return True
+        elif alt in t:
+            return True
+    return False
+
+
 def _spec(value: Any) -> dict[str, Any]:
     """Ustawienia jednego wyszukiwania (wartość z SEARCHES: tekst albo słownik)."""
     cfg: dict[str, Any] = {
@@ -105,8 +120,10 @@ def _is_relevant(title: str, query: str, price: float, cfg: dict[str, Any] | Non
         return False
     if not cfg["strict"]:
         return True
-    tokens = cfg["must"] or [x for x in _norm(query).split() if x not in _STOP]
-    return all(_norm(x) in t for x in tokens)
+    if cfg["must"]:
+        return all(_has(t, tok) for tok in cfg["must"])
+    tokens = [x for x in _norm(query).split() if x not in _STOP]
+    return all(x in t for x in tokens)
 
 
 def _seller_country(it: dict[str, Any]) -> str | None:
