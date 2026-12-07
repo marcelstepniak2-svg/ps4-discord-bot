@@ -9,7 +9,7 @@ from typing import Any
 
 import requests
 
-from vinted import fetch_shipping, fetch_vinted
+from vinted import fetch_shipping, fetch_vinted, seller_currency
 
 # --- Konfiguracja ze zmiennych środowiskowych ---
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
@@ -116,6 +116,9 @@ def format_alert_message(eval_data: dict[str, Any]) -> str:
         f"• Mediana cen innych ofert: **{eval_data['median_price']:.2f} {cur}**",
         f"• Szacowany zysk po odsprzedaży za medianę: **{eval_data['profit']:.2f} {cur}** (-{eval_data['discount_ratio'] * 100:.0f}% względem mediany)",
     ]
+    ccy = eval_data.get("seller_ccy")
+    if ccy and ccy != "PLN":
+        lines.append(f"• UWAGA: sprzedawca zza granicy (oferta w {ccy}), wysyłka międzynarodowa może być droższa")
     if eval_data["url"]:
         lines.append(f"• Link: {eval_data['url']}")
     return "\n".join(lines)
@@ -367,6 +370,7 @@ def run_once() -> None:
                 evaluation = evaluate_listing(listing, comps, SHIPPING_ASSUMED)
                 evaluation["shipping_exact"] = False
 
+            evaluation["seller_ccy"] = seller_currency(listing_id)
             if evaluation["is_deal"]:
                 if send_alert(format_alert_message(evaluation)):
                     seen_ids.update({listing_id, sig} - {""})
