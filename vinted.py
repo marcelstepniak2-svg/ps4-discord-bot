@@ -388,6 +388,25 @@ if __name__ == "__main__":
         # test wysyłki jednego ogłoszenia: python3 vinted.py ship 11109560064
         print("Wysyłka:", fetch_shipping(sys.argv[2], debug=True))
         sys.exit(0)
+    if len(sys.argv) >= 3 and sys.argv[1] == "shipdump":
+        # diagnostyka: python3 vinted.py shipdump ID [cena_oferty, np. 34.0]
+        sess = _new_session()
+        r = sess.get(f"{BASE_URL}/items/{sys.argv[2]}", headers={"Accept": "text/html,application/xhtml+xml"}, timeout=25)
+        t = r.text.replace('\\"', '"').replace("\\u0022", '"').replace("\\/", "/")
+        print("kod:", r.status_code, "| rozmiar:", len(t))
+        seen: dict[str, str] = {}
+        for m in re.finditer(r'"([A-Za-z_]*(?:[Ss]hipp?|[Dd]eliver|[Cc]arrier|[Pp]arcel|[Pp]ostage|[Pp]ickup)[A-Za-z_]*)"\s*:\s*([^,}\]]{0,70})', t):
+            seen.setdefault(m.group(1), m.group(2))
+        print("--- klucze o wysyłce (bez tłumaczeń) ---")
+        for k, val in list(seen.items())[:40]:
+            print(f"{k} = {val}")
+        if len(sys.argv) >= 4:
+            print(f"--- fragmenty wokół ceny {sys.argv[3]} ---")
+            for i, m in enumerate(re.finditer(re.escape(sys.argv[3]), t)):
+                print("...", t[max(0, m.start() - 120): m.end() + 160].replace("\n", " "), "...")
+                if i >= 3:
+                    break
+        sys.exit(0)
     if len(sys.argv) >= 2 and sys.argv[1] == "users":
         # diagnostyka: jak Vinted opisuje sprzedawców (kraj) w wynikach wyszukiwania
         sess = _new_session()
