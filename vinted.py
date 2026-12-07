@@ -257,6 +257,21 @@ def _search(session: requests.Session, query: str, max_price: Any = MAX_PRICE) -
 SHIPPING_DEBUG = os.getenv("VINTED_DEBUG", "") not in ("", "0")
 _ship_session: requests.Session | None = None
 _ship_cache: dict[str, float | None] = {}
+_seller_ccy: dict[str, str | None] = {}
+
+
+def _normalize_page(html: str) -> str:
+    return html.replace('\\"', '"').replace("\\u0022", '"').replace("\\/", "/")
+
+
+def _seller_currency_from_html(t: str) -> str | None:
+    m = re.search(r'"sellerOriginalAskingAmount"\s*:\s*\{[^{}]*?"currencyCode"\s*:\s*"([A-Z]{3})"', t)
+    return m.group(1) if m else None
+
+
+def seller_currency(item_id: str) -> str | None:
+    """Waluta, w której sprzedawca wystawił ofertę (np. CZK = sprzedawca z Czech), jeśli znamy."""
+    return _seller_ccy.get(str(item_id))
 
 
 def _shipping_from_html(html: str) -> tuple[float | None, list[str]]:
@@ -309,6 +324,7 @@ def fetch_shipping(item_id: str, debug: bool = False) -> float | None:
                 print(f"[WARN] Strona ogłoszenia {item_id}: kod {r.status_code}")
                 return None
             value, snippets = _shipping_from_html(r.text)
+            _seller_ccy[item_id] = _seller_currency_from_html(_normalize_page(r.text))
             if value is None or SHIPPING_DEBUG or debug:
                 print(f"[DEBUG] Wysyłka {item_id}: {value} | rozmiar strony {len(r.text)} B")
                 for sn in snippets:
@@ -417,6 +433,22 @@ if __name__ == "__main__":
         print("--- klucze o wysyłce (bez tłumaczeń) ---")
         for k, val in list(seen.items())[:40]:
             print(f"{k} = {val}")
+        mode = sys.argv[4] if len(sys.argv) >= 5 else ""
+        if mode.startswith("s") and mode[1:].isdigit():
+            ms = list(re.finditer(r'"type"\s*:\s*"shipping"', t))
+            n = int(mode[1:])
+            print(f"--- wystąpień 'type: shipping': {len(ms)}; pokazuję nr {n} ---")
+            if 1 <= n <= len(ms):
+                m = ms[n - 1]
+                print(t[max(0, m.start() - 200): m.end() + 900])
+            sys.exit(0)
+        if mode == "t":
+            m = re.search(r'"totalAmount"', t)
+            print("--- blok z totalAmount ---")
+            if m:
+                print(t[max(0, m.start() - 100): m.end() + 800])
+            sys.exit(0)
+        print("waluta sprzedawcy:", _seller_currency_from_html(t))
         if len(sys.argv) >= 4:
             print(f"--- fragmenty wokół ceny {sys.argv[3]} ---")
             for i, m in enumerate(re.finditer(re.escape(sys.argv[3]), t)):
