@@ -25,6 +25,10 @@ SHIPPING_MIN = float(os.getenv("SHIPPING_MIN", "5") or "5")
 SHIPPING_ASSUMED = float(os.getenv("SHIPPING_ASSUMED", "15") or "15")
 MAX_DETAIL_PER_RUN = int(os.getenv("MAX_DETAIL_PER_RUN", "8") or "8")
 DETAIL_PAUSE = float(os.getenv("DETAIL_PAUSE", "2") or "2")
+# Cena rynkowa = dolny percentyl cen ofert (nie mediana): sprzedaje się to, co tanie,
+# a ceny wywoławcze są zwykle zawyżone. 0.25 = cena, poniżej której jest 25% ofert. 0.5 = zwykła mediana.
+MARKET_PERCENTILE = float(os.getenv("MARKET_PERCENTILE", "0.25") or "0.25")
+MIN_COMPS = int(os.getenv("MIN_COMPS", "5") or "5")  # min. liczba ofert do porównania, inaczej nie oceniamy
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SEEN_LISTINGS_FILE = os.path.join(BASE_DIR, "seen_listings.json")
@@ -35,6 +39,21 @@ def _median(values: list[float]) -> float:
     v = sorted(values)
     n = len(v)
     return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
+def _percentile(values: list[float], q: float) -> float:
+    v = sorted(values)
+    n = len(v)
+    if n == 1:
+        return v[0]
+    pos = (n - 1) * min(max(q, 0.0), 1.0)
+    lo = int(pos)
+    hi = min(lo + 1, n - 1)
+    return v[lo] + (v[hi] - v[lo]) * (pos - lo)
+
+
+def _market_price(values: list[float]) -> float:
+    return _percentile(values, MARKET_PERCENTILE)
 
 
 def load_seen_listings(filepath: str = SEEN_LISTINGS_FILE) -> set[str]:
@@ -61,7 +80,7 @@ def save_seen_listings(seen_ids: set[str], filepath: str = SEEN_LISTINGS_FILE) -
 def evaluate_listing(
     listing: dict[str, Any], comparables: list[float], shipping: float | None = None
 ) -> dict[str, Any] | None:
-    if not comparables:
+    if len(comparables) < MIN_COMPS:
         return None
     try:
         offer_price = float(listing["price"])
@@ -70,7 +89,7 @@ def evaluate_listing(
     if offer_price <= 0:
         return None
 
-    median_price = float(_median(comparables))
+    median_price = float(_market_price(comparables))  # nazwa pola zostaje, ale to cena rynkowa (dolny percentyl)
     if median_price <= 0:
         return None
 
@@ -91,6 +110,9 @@ def evaluate_listing(
         "total_cost": total_cost,
         "currency": str(listing.get("currency", "PLN")),
         "median_price": median_price,
+        "real_median": float(_median(comparables)),
+        "n_comps": len(comparables),
+        "cheapest": sorted(comparables)[:4],
         "profit": profit,
         "discount_ratio": discount_ratio,
         "url": str(listing.get("url", "")),
@@ -106,8 +128,11 @@ def format_alert_message(eval_data: dict[str, Any]) -> str:
         f"• Cena oferty: **{eval_data['offer_price']:.2f} {cur}** (z ochroną: {eval_data['protected']:.2f} {cur})",
         f"• Wysyłka ({ship_note}): **{eval_data['shipping']:.2f} {cur}**",
         f"• Razem płacisz: **{eval_data['total_cost']:.2f} {cur}**",
-        f"• Mediana cen innych ofert: **{eval_data['median_price']:.2f} {cur}**",
-        f"• Szacowany zysk po odsprzedaży za medianę: **{eval_data['profit']:.2f} {cur}** (-{eval_data['discount_ratio'] * 100:.0f}% względem mediany)",
+        f"• Cena rynkowa (dolny kwartyl cen ofert): **{eval_data['median_price']:.2f} {cur}**",
+        f"• Porównano z {eval_data['n_comps']} ofertami, najtańsze: "
+        + ", ".join(f"{x:.0f}" for x in eval_data["cheapest"])
+        + f" | mediana ofert: {eval_data['real_median']:.0f}",
+        f"• Szacowany zysk po odsprzedaży za cenę rynkową: **{eval_data['profit']:.2f} {cur}** (-{eval_data['discount_ratio'] * 100:.0f}% względem ceny rynkowej)",
     ]
     ccy = eval_data.get("seller_ccy")
     if ccy and ccy != "PLN":
