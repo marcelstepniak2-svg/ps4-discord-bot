@@ -8,8 +8,6 @@ import requests
 BASE_URL = "https://www.vinted.pl"
 API_URL = "https://api.vinted.pl/svc-catalogue/items"  # od września 2026 (stary /api/v2/catalog/items zwraca 404)
 
-# klucz gry -> zapytanie wyszukiwania na Vinted
-# Klucz musi być unikalny, bo po nim liczona jest mediana cen.
 # Fragmenty tytułu (bez polskich znaków), przez które oferta telefonu jest pomijana.
 PHONE_EXCLUDE = [
     "atrapa", "na czesci", "czesci", "uszkodz", "icloud", "blokad", "zablokowan",
@@ -17,6 +15,14 @@ PHONE_EXCLUDE = [
 ]
 # Telefony kosztują setki złotych: własne widełki cen i własna lista wykluczeń.
 PHONE = {"min_price": 300, "max_price": 2500, "exclude": PHONE_EXCLUDE}
+
+# Kierownice / akcesoria dla kolegi: szersze widełki cen niż gry
+WHEEL_EXCLUDE = [
+    "na czesci", "czesci", "uszkodz", "kabel", "zasilacz", "uchwyt",
+    "instrukcj", "pudelko", "samo pudel", "naklejk",
+]
+COBRA_WHEEL = {"min_price": 30, "max_price": 600, "exclude": WHEEL_EXCLUDE}
+XBOX_GAME = {"min_price": 15, "max_price": 150}
 
 # klucz -> zapytanie (tekst) albo słownik z ustawieniami:
 #   "q": zapytanie, "min_price"/"max_price": widełki ceny, "exclude": własne wykluczenia,
@@ -37,6 +43,13 @@ SEARCHES: dict[str, Any] = {
     "iphone_12_black": {"q": "iphone 12 czarny", "must": ["iphone", "12"], **PHONE},
     "iphone_12_blue": {"q": "iphone 12 niebieski", "must": ["iphone", "12"], **PHONE},
     "iphone_12_white": {"q": "iphone 12 biały", "must": ["iphone", "12"], **PHONE},
+}
+
+# Wyszukiwania wyłącznie na osobny kanał kolegi (bez dostępu do komend).
+# Dopasuj tytuły gier na Xboxa i frazy kierownic Cobra według potrzeb.
+FRIEND_SEARCHES: dict[str, Any] = {
+    "friend_xbox_gry": {"q": "gry xbox", "must": ["xbox"], **XBOX_GAME},
+    "friend_kierownica_cobra": {"q": "kierownica cobra", "must": ["cobra"], **COBRA_WHEEL},
 }
 
 # Koszt dla kupującego = cena + ochrona kupujących + wysyłka.
@@ -74,7 +87,7 @@ HEADERS = {
 
 
 _PL = str.maketrans("ąćęłńóśźż", "acelnoszz")
-_STOP = {"ps4", "ps", "the", "of", "a", "and"}
+_STOP = {"ps4", "ps", "xbox", "the", "of", "a", "and"}
 
 
 def _norm(text: str) -> str:
@@ -98,7 +111,7 @@ def _has(t: str, token: str) -> bool:
 
 
 def _spec(value: Any) -> dict[str, Any]:
-    """Ustawienia jednego wyszukiwania (wartość z SEARCHES: tekst albo słownik)."""
+    """Ustawienia jednego wyszukiwania (wartość z SEARCHES/FRIEND_SEARCHES: tekst albo słownik)."""
     cfg: dict[str, Any] = {
         "q": "", "min_price": MIN_PRICE, "max_price": MAX_PRICE,
         "strict": True, "must": None, "exclude": EXCLUDE_WORDS,
@@ -277,8 +290,6 @@ def seller_currency(item_id: str) -> str | None:
 def _shipping_from_html(html: str) -> tuple[float | None, list[str]]:
     """Szuka ceny wysyłki w kodzie strony ogłoszenia. Zwraca (najniższa znaleziona, fragmenty do diagnostyki)."""
     t = html.replace('\\"', '"').replace("\\u0022", '"').replace("\\/", "/")
-    # Dokładny format strony ogłoszenia Vinted (potwierdzony na prawdziwym ogłoszeniu):
-    # "shipping":{"type":"shipping","originalPrice":{"amount":"14.4",...},"finalPrice":{"amount":"14.4",...},"isFree":false,...}
     exact: list[float] = []
     for m in re.finditer(r'"shipping"\s*:\s*\{"type"\s*:\s*"shipping"', t):
         window = t[m.start(): m.start() + 600]
@@ -292,11 +303,8 @@ def _shipping_from_html(html: str) -> tuple[float | None, list[str]]:
     if exact:
         return min(exact), snippets0
     patterns = [
-        # "shipping_price": {"amount": "7.99", ...}
         r'"[A-Za-z_]*[Ss]hipp?ing[A-Za-z_]*"\s*:\s*\{[^{}]{0,200}?"(?:amount|value)"\s*:\s*"?(\d+(?:[.,]\d+)?)',
-        # "shippingPrice": "7.99"  /  "shipping_cost": 7.99
         r'"[A-Za-z_]*[Ss]hipp?ing_?[A-Za-z_]*(?:[Pp]rice|[Cc]ost|[Ff]ee)[A-Za-z_]*"\s*:\s*"?(\d+(?:[.,]\d+)?)',
-        # tekst na stronie: "Wysyłka od 7,99 zł"
         r'(?:[Ww]ysyłk|[Dd]ostaw)[^<>{}"]{0,40}?(\d+[.,]\d{2})\s*(?:zł|PLN)',
     ]
     found: list[float] = []
@@ -306,7 +314,7 @@ def _shipping_from_html(html: str) -> tuple[float | None, list[str]]:
                 v = float(m.group(1).replace(",", "."))
             except ValueError:
                 continue
-            if 1.0 <= v <= 60.0:  # odrzuca 0 (darmowa/brak) i śmieci
+            if 1.0 <= v <= 60.0:
                 found.append(v)
     snippets: list[str] = []
     for m in re.finditer(r"[Ss]hipp?ing|[Ww]ysyłk", t):
@@ -332,7 +340,7 @@ def fetch_shipping(item_id: str, debug: bool = False) -> float | None:
                 timeout=25,
             )
             if r.status_code in (401, 403) and attempt == 1:
-                _ship_session = None  # odśwież ciasteczka i spróbuj raz jeszcze
+                _ship_session = None
                 continue
             if r.status_code != 200:
                 print(f"[WARN] Strona ogłoszenia {item_id}: kod {r.status_code}")
@@ -351,9 +359,8 @@ def fetch_shipping(item_id: str, debug: bool = False) -> float | None:
     return None
 
 
-
 def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
-    """Zwraca (listings, comparables_by_key) w formacie oczekiwanym przez bot.py."""
+    """Zwraca (listings, comparables_by_key) w formacie oczekiwanym przez bot_lite.py."""
     listings: list[dict[str, Any]] = []
     comparables: dict[str, list[float]] = {}
 
@@ -363,67 +370,73 @@ def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
         print(f"[ERROR] Nie udało się otworzyć sesji Vinted: {exc}")
         return listings, comparables
 
-    for key, spec in SEARCHES.items():
-        cfg = _spec(spec)
-        query = cfg["q"]
-        try:
-            items = _search(session, query, cfg["max_price"])
-            if items is None:
-                # możliwe wygaśnięcie ciasteczek: odśwież sesję i spróbuj raz jeszcze
-                session = _new_session()
+    all_sources: list[tuple[str, dict[str, Any]]] = [
+        ("main", SEARCHES),
+        ("friend", FRIEND_SEARCHES),
+    ]
+
+    for target, mapping in all_sources:
+        for key, spec in mapping.items():
+            cfg = _spec(spec)
+            query = cfg["q"]
+            try:
                 items = _search(session, query, cfg["max_price"])
-        except requests.RequestException as exc:
-            print(f"[ERROR] Błąd sieci dla '{query}': {exc}")
-            items = None
+                if items is None:
+                    session = _new_session()
+                    items = _search(session, query, cfg["max_price"])
+            except requests.RequestException as exc:
+                print(f"[ERROR] Błąd sieci dla '{query}': {exc}")
+                items = None
 
-        if not items:
+            if not items:
+                time.sleep(PAUSE_BETWEEN)
+                continue
+
+            prices: list[float] = []
+            skipped = 0
+            foreign = 0
+            for it in items:
+                price = _parse_price(it.get("price"))
+                if price is None:
+                    price = _parse_price(it.get("price_numeric"))
+                if price is None or price <= 0:
+                    continue
+                if _is_foreign(it):
+                    foreign += 1
+                    continue
+                title = str(it.get("title", "Bez tytułu"))
+                if not _is_relevant(title, query, price, cfg):
+                    skipped += 1
+                    continue
+                item_id = str(it.get("id", "")).strip()
+                if not item_id:
+                    continue
+                with_protection = _price_with_protection(it, price)
+                total_cost = round(with_protection + SHIPPING_COST, 2)
+                prices.append(price)
+                listings.append(
+                    {
+                        "id": item_id,
+                        "key": key,
+                        "target": target,
+                        "title": title,
+                        "sig": f"{_norm(title)}|{price:.2f}",
+                        "price": price,
+                        "protected": round(with_protection, 2),
+                        "total_cost": total_cost,
+                        "currency": "PLN",
+                        "url": _full_url(it.get("url") or it.get("path"), item_id),
+                    }
+                )
+
+            if foreign:
+                print(f"[INFO] '{query}': pominięto {foreign} ofert z zagranicy")
+            if skipped:
+                print(f"[INFO] '{query}': pominięto {skipped} ofert (okładki, pudełka, za tanie, inne gry)")
+            if len(prices) >= MIN_COMPARABLES:
+                comparables[key] = prices
+
             time.sleep(PAUSE_BETWEEN)
-            continue
-
-        prices: list[float] = []
-        skipped = 0
-        foreign = 0
-        for it in items:
-            price = _parse_price(it.get("price"))
-            if price is None:
-                price = _parse_price(it.get("price_numeric"))
-            if price is None or price <= 0:
-                continue
-            if _is_foreign(it):
-                foreign += 1
-                continue
-            title = str(it.get("title", "Bez tytułu"))
-            if not _is_relevant(title, query, price, cfg):
-                skipped += 1
-                continue
-            item_id = str(it.get("id", "")).strip()
-            if not item_id:
-                continue
-            with_protection = _price_with_protection(it, price)
-            total_cost = round(with_protection + SHIPPING_COST, 2)
-            prices.append(price)
-            listings.append(
-                {
-                    "id": item_id,
-                    "key": key,
-                    "title": title,
-                    "sig": f"{_norm(title)}|{price:.2f}",
-                    "price": price,
-                    "protected": round(with_protection, 2),
-                    "total_cost": total_cost,
-                    "currency": "PLN",
-                    "url": _full_url(it.get("url") or it.get("path"), item_id),
-                }
-            )
-
-        if foreign:
-            print(f"[INFO] '{query}': pominięto {foreign} ofert z zagranicy")
-        if skipped:
-            print(f"[INFO] '{query}': pominięto {skipped} ofert (okładki, pudełka, za tanie, inne gry)")
-        if len(prices) >= MIN_COMPARABLES:
-            comparables[key] = prices
-
-        time.sleep(PAUSE_BETWEEN)
 
     print(f"[INFO] Vinted: {len(listings)} ofert, {len(comparables)} grup z medianą")
     return listings, comparables
@@ -432,54 +445,8 @@ def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
 if __name__ == "__main__":
     import sys
     if len(sys.argv) >= 3 and sys.argv[1] == "ship":
-        # test wysyłki jednego ogłoszenia: python3 vinted.py ship 11109560064
         print("Wysyłka:", fetch_shipping(sys.argv[2], debug=True))
         sys.exit(0)
-    if len(sys.argv) >= 3 and sys.argv[1] == "shipdump":
-        # diagnostyka: python3 vinted.py shipdump ID [cena_oferty, np. 34.0]
-        sess = _new_session()
-        r = sess.get(f"{BASE_URL}/items/{sys.argv[2]}", headers={"Accept": "text/html,application/xhtml+xml"}, timeout=25)
-        t = r.text.replace('\\"', '"').replace("\\u0022", '"').replace("\\/", "/")
-        print("kod:", r.status_code, "| rozmiar:", len(t))
-        seen: dict[str, str] = {}
-        for m in re.finditer(r'"([A-Za-z_]*(?:[Ss]hipp?|[Dd]eliver|[Cc]arrier|[Pp]arcel|[Pp]ostage|[Pp]ickup)[A-Za-z_]*)"\s*:\s*([^,}\]]{0,70})', t):
-            seen.setdefault(m.group(1), m.group(2))
-        print("--- klucze o wysyłce (bez tłumaczeń) ---")
-        for k, val in list(seen.items())[:40]:
-            print(f"{k} = {val}")
-        mode = sys.argv[4] if len(sys.argv) >= 5 else ""
-        if mode.startswith("s") and mode[1:].isdigit():
-            ms = list(re.finditer(r'"type"\s*:\s*"shipping"', t))
-            n = int(mode[1:])
-            print(f"--- wystąpień 'type: shipping': {len(ms)}; pokazuję nr {n} ---")
-            if 1 <= n <= len(ms):
-                m = ms[n - 1]
-                print(t[max(0, m.start() - 200): m.end() + 900])
-            sys.exit(0)
-        if mode == "t":
-            m = re.search(r'"totalAmount"', t)
-            print("--- blok z totalAmount ---")
-            if m:
-                print(t[max(0, m.start() - 100): m.end() + 800])
-            sys.exit(0)
-        print("waluta sprzedawcy:", _seller_currency_from_html(t))
-        if len(sys.argv) >= 4:
-            print(f"--- fragmenty wokół ceny {sys.argv[3]} ---")
-            for i, m in enumerate(re.finditer(re.escape(sys.argv[3]), t)):
-                print("...", t[max(0, m.start() - 120): m.end() + 160].replace("\n", " "), "...")
-                if i >= 3:
-                    break
-        sys.exit(0)
-    if len(sys.argv) >= 2 and sys.argv[1] == "users":
-        # diagnostyka: jak Vinted opisuje sprzedawców (kraj) w wynikach wyszukiwania
-        sess = _new_session()
-        for it in (_search(sess, "god of war ps4") or [])[:10]:
-            print(it.get("id"), it.get("price"), str(it.get("url"))[:70])
-            print("   user:", str(it.get("user"))[:300])
-            print("   pola z 'country':", {k: v for k, v in it.items() if "country" in k.lower()})
-            print("   wykryty kraj:", _seller_country(it), "| zagraniczna:", _is_foreign(it))
-        sys.exit(0)
-    # szybki test z konsoli: python vinted.py
     ls, comps = fetch_vinted()
     for k, v in comps.items():
         print(k, "mediana:", _median(v), "ofert:", len(v))
