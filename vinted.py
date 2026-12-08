@@ -6,28 +6,33 @@ from typing import Any
 import requests
 
 BASE_URL = "https://www.vinted.pl"
-API_URL = "https://api.vinted.pl/svc-catalogue/items"  # od września 2026 (stary /api/v2/catalog/items zwraca 404)
+API_URL = "https://api.vinted.pl/svc-catalogue/items"
 
-# Fragmenty tytułu (bez polskich znaków), przez które oferta telefonu jest pomijana.
 PHONE_EXCLUDE = [
     "atrapa", "na czesci", "czesci", "uszkodz", "icloud", "blokad", "zablokowan",
     "tylko etui", "samo etui", "szklo", "folia", "ladowark", "kabel", "pokrowiec", "obudowa",
 ]
-# Telefony kosztują setki złotych: własne widełki cen i własna lista wykluczeń.
 PHONE = {"min_price": 300, "max_price": 2500, "exclude": PHONE_EXCLUDE}
 
-# Kierownice / akcesoria dla kolegi: szersze widełki cen niż gry
 WHEEL_EXCLUDE = [
     "na czesci", "czesci", "uszkodz", "kabel", "zasilacz", "uchwyt",
     "instrukcj", "pudelko", "samo pudel", "naklejk",
 ]
 COBRA_WHEEL = {"min_price": 30, "max_price": 600, "exclude": WHEEL_EXCLUDE}
-XBOX_GAME = {"min_price": 15, "max_price": 150}
 
-# klucz -> zapytanie (tekst) albo słownik z ustawieniami:
-#   "q": zapytanie, "min_price"/"max_price": widełki ceny, "exclude": własne wykluczenia,
-#   "strict": False = nie wymagaj nazwy z zapytania w tytule, "must": lista słów, które muszą być w tytule.
-# Klucz musi być unikalny, bo po nim liczona jest mediana cen.
+XBOX_MODERN_GAME = {
+    "min_price": 15,
+    "max_price": 80,
+    "must": ["xbox one|series x|series s|xbox series"],
+    "exclude": [
+        "okladk", "etui", "puste", "pusty", "pusta", "bez gry", "bez plyty", "bez plytki",
+        "sam box", "samo pudel", "tylko pudel", "tylko okladk", "sama okladk",
+        "plakat", "poster", "figurk", "naklejk", "artbook", "soundtrack", "amiibo",
+        "cover only", "case only", "empty", "wkladka", "wkladki",
+        "xbox 360", "360", "classic", "xbox original",
+    ],
+}
+
 SEARCHES: dict[str, Any] = {
     "Gta_5_ps4": {"q": "Gta 5 ps4", "must": ["gta|grand theft auto", "gta5|5|v|five"]},
     "the_last_of_us_ps4": {"q": "the last of us ps4", "must": ["last of us|tlou"]},
@@ -45,25 +50,33 @@ SEARCHES: dict[str, Any] = {
     "iphone_12_white": {"q": "iphone 12 biały", "must": ["iphone", "12"], **PHONE},
 }
 
-# Wyszukiwania wyłącznie na osobny kanał kolegi (bez dostępu do komend).
-# Dopasuj tytuły gier na Xboxa i frazy kierownic Cobra według potrzeb.
 FRIEND_SEARCHES: dict[str, Any] = {
-    "friend_xbox_gry": {"q": "gry xbox", "must": ["xbox"], **XBOX_GAME},
-    "friend_kierownica_cobra": {"q": "kierownica cobra", "must": ["cobra"], **COBRA_WHEEL},
+    "friend_xbox_one_series_gry": {"q": "gra xbox one series", **XBOX_MODERN_GAME},
+    "friend_cobra_gt900": {
+        "q": "cobra gt900",
+        "must": ["cobra", "gt 900|gt900"],
+        **COBRA_WHEEL,
+    },
+    "friend_cobra_gt900_pro": {
+        "q": "cobra gt900 pro",
+        "must": ["cobra", "gt 900|gt900", "pro"],
+        **COBRA_WHEEL,
+    },
+    "friend_cobra_gt987ff_pro": {
+        "q": "cobra gt987ff pro",
+        "must": ["cobra", "987ff|987 ff"],
+        **COBRA_WHEEL,
+    },
 }
 
-# Koszt dla kupującego = cena + ochrona kupujących + wysyłka.
-# Jeśli Vinted poda w ofercie cenę łączną z ochroną (total_item_price), bot użyje jej.
-# W przeciwnym razie ochrona liczona jest wzorem: stała + procent ceny (do dopasowania).
 PROTECTION_FIXED = float(os.getenv("PROTECTION_FIXED", "0.70") or "0.70")
 PROTECTION_RATE = float(os.getenv("PROTECTION_RATE", "0.05") or "0.05")
 SHIPPING_COST = float(os.getenv("SHIPPING_COST", "9.0") or "9.0")
 
-HOME_COUNTRY = os.getenv("HOME_COUNTRY", "").strip().upper()  # np. PL, żeby brać tylko polskich sprzedawców; puste = wszyscy (też z zagranicy)
+HOME_COUNTRY = os.getenv("HOME_COUNTRY", "").strip().upper()
 
-MIN_PRICE = 15         # oferty tańsze niż tyle (PLN) to zwykle okładki, pudełka i inne śmieci
+MIN_PRICE = 15
 
-# Jeśli tytuł zawiera któryś z tych fragmentów (bez polskich znaków), oferta jest pomijana.
 EXCLUDE_WORDS = [
     "okladk", "etui", "puste", "pusty", "pusta", "bez gry", "bez plyty", "bez plytki",
     "sam box", "samo pudel", "tylko pudel", "tylko okladk", "sama okladk",
@@ -71,10 +84,10 @@ EXCLUDE_WORDS = [
     "cover only", "case only", "empty", "wkladka", "wkladki",
 ]
 
-PER_PAGE = 40          # ile ofert na jedno wyszukiwanie
-MAX_PRICE = 80         # ignoruj oferty droższe niż tyle (PLN), None = bez limitu
-MIN_COMPARABLES = 5    # minimum ofert, żeby mediana miała sens
-PAUSE_BETWEEN = 3.0    # sekundy przerwy między zapytaniami (mniejsza szansa na blokadę)
+PER_PAGE = 40
+MAX_PRICE = 80
+MIN_COMPARABLES = 3
+PAUSE_BETWEEN = 3.0
 
 HEADERS = {
     "User-Agent": (
@@ -85,19 +98,25 @@ HEADERS = {
     "Accept-Language": "pl-PL,pl;q=0.9,en;q=0.8",
 }
 
-
 _PL = str.maketrans("ąćęłńóśźż", "acelnoszz")
-_STOP = {"ps4", "ps", "xbox", "the", "of", "a", "and"}
+_STOP = {
+    "ps4", "ps", "xbox", "one", "360", "series", "x", "s",
+    "gra", "gry", "the", "of", "a", "and", "pro", "cobra", "gt",
+}
 
 
 def _norm(text: str) -> str:
     t = text.lower().translate(_PL).replace("-", " ")
-    return re.sub(r"(\d)\s+gb\b", r"\1gb", t)  # "128 GB" = "128gb"
+    t = re.sub(r"(\d)\s+gb\b", r"\1gb", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _title_key(title: str) -> str:
+    toks = [w for w in re.findall(r"[a-z0-9]+", _norm(title)) if w not in _STOP and len(w) > 1]
+    return " ".join(toks[:4])
 
 
 def _has(t: str, token: str) -> bool:
-    """Czy znormalizowany tytuł zawiera token. Alternatywy rozdziel kreską: "5|v|gta5".
-    Krótkie (1-2 znaki) muszą stać jako osobne słowo, dłuższe mogą być fragmentem."""
     for alt in _norm(token).split("|"):
         alt = alt.strip()
         if not alt:
@@ -111,7 +130,6 @@ def _has(t: str, token: str) -> bool:
 
 
 def _spec(value: Any) -> dict[str, Any]:
-    """Ustawienia jednego wyszukiwania (wartość z SEARCHES/FRIEND_SEARCHES: tekst albo słownik)."""
     cfg: dict[str, Any] = {
         "q": "", "min_price": MIN_PRICE, "max_price": MAX_PRICE,
         "strict": True, "must": None, "exclude": EXCLUDE_WORDS,
@@ -124,12 +142,11 @@ def _spec(value: Any) -> dict[str, Any]:
 
 
 def _is_relevant(title: str, query: str, price: float, cfg: dict[str, Any] | None = None) -> bool:
-    """Czy to naprawdę to, czego szukasz, a nie okładka, etui czy gadżet."""
     cfg = cfg or _spec(query)
     if price < cfg["min_price"]:
         return False
     t = _norm(title)
-    if any(w in t for w in cfg["exclude"]):
+    if any(_norm(w) in t for w in cfg["exclude"]):
         return False
     if not cfg["strict"]:
         return True
@@ -140,7 +157,6 @@ def _is_relevant(title: str, query: str, price: float, cfg: dict[str, Any] | Non
 
 
 def _seller_country(it: dict[str, Any]) -> str | None:
-    """Kraj sprzedawcy, jeśli Vinted poda go w danych oferty (szukamy w kilku możliwych polach)."""
     user = it.get("user") if isinstance(it.get("user"), dict) else {}
     for src in (it, user):
         for k in ("country_code", "country_iso_code", "country_iso", "seller_country_code", "country"):
@@ -158,7 +174,7 @@ def _is_foreign(it: dict[str, Any]) -> bool:
         return True
     url = it.get("url")
     if isinstance(url, str) and url.startswith("http") and "vinted.pl" not in url:
-        return True  # oferta z innej domeny Vinted (np. vinted.de)
+        return True
     return False
 
 
@@ -172,8 +188,6 @@ def _new_session() -> requests.Session:
     s = requests.Session()
     s.headers.update(HEADERS)
     s.headers.update({"Origin": BASE_URL, "Referer": BASE_URL + "/"})
-    # Strona główna wydaje anonimowy token w ciasteczku access_token_web.
-    # Nowe API wymaga go w nagłówku Authorization (konto ani klucz nie są potrzebne).
     s.head(BASE_URL, timeout=15)
     token = s.cookies.get("access_token_web")
     if not token:
@@ -202,7 +216,6 @@ _warned_fallback = False
 
 
 def _price_with_protection(it: dict[str, Any], price: float) -> float:
-    """Dolna cena z aplikacji (z ochroną kupujących). Najpierw bierzemy ją prosto z Vinted."""
     global _warned_fallback
     for field in ("total_item_price", "total_price"):
         val = _parse_price(it.get(field))
@@ -238,7 +251,6 @@ def _search(session: requests.Session, query: str, max_price: Any = MAX_PRICE) -
     }
     if max_price:
         params["price_to"] = max_price
-    # nowe API odrzuca puste parametry (400), więc nic pustego nie wysyłamy
     params = {k: v for k, v in params.items() if v not in (None, "")}
 
     r = session.get(API_URL, params=params, timeout=15)
@@ -266,7 +278,6 @@ def _search(session: requests.Session, query: str, max_price: Any = MAX_PRICE) -
     return items or []
 
 
-# --- Dokładna cena wysyłki (strona ogłoszenia) ---
 SHIPPING_DEBUG = os.getenv("VINTED_DEBUG", "") not in ("", "0")
 _ship_session: requests.Session | None = None
 _ship_cache: dict[str, float | None] = {}
@@ -283,12 +294,10 @@ def _seller_currency_from_html(t: str) -> str | None:
 
 
 def seller_currency(item_id: str) -> str | None:
-    """Waluta, w której sprzedawca wystawił ofertę (np. CZK = sprzedawca z Czech), jeśli znamy."""
     return _seller_ccy.get(str(item_id))
 
 
 def _shipping_from_html(html: str) -> tuple[float | None, list[str]]:
-    """Szuka ceny wysyłki w kodzie strony ogłoszenia. Zwraca (najniższa znaleziona, fragmenty do diagnostyki)."""
     t = html.replace('\\"', '"').replace("\\u0022", '"').replace("\\/", "/")
     exact: list[float] = []
     for m in re.finditer(r'"shipping"\s*:\s*\{"type"\s*:\s*"shipping"', t):
@@ -325,7 +334,6 @@ def _shipping_from_html(html: str) -> tuple[float | None, list[str]]:
 
 
 def fetch_shipping(item_id: str, debug: bool = False) -> float | None:
-    """Najniższa cena wysyłki z ogłoszenia (zł) albo None, gdy nie udało się jej odczytać."""
     global _ship_session
     item_id = str(item_id)
     if item_id in _ship_cache:
@@ -360,9 +368,9 @@ def fetch_shipping(item_id: str, debug: bool = False) -> float | None:
 
 
 def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
-    """Zwraca (listings, comparables_by_key) w formacie oczekiwanym przez bot_lite.py."""
     listings: list[dict[str, Any]] = []
     comparables: dict[str, list[float]] = {}
+    by_title: dict[str, list[float]] = {}
 
     try:
         session = _new_session()
@@ -413,11 +421,15 @@ def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
                     continue
                 with_protection = _price_with_protection(it, price)
                 total_cost = round(with_protection + SHIPPING_COST, 2)
+                tkey = _title_key(title)
+                if tkey:
+                    by_title.setdefault(tkey, []).append(price)
                 prices.append(price)
                 listings.append(
                     {
                         "id": item_id,
                         "key": key,
+                        "tkey": tkey,
                         "target": target,
                         "title": title,
                         "sig": f"{_norm(title)}|{price:.2f}",
@@ -438,17 +450,9 @@ def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
 
             time.sleep(PAUSE_BETWEEN)
 
+    for tkey, tprices in by_title.items():
+        if len(tprices) >= MIN_COMPARABLES:
+            comparables[f"title:{tkey}"] = tprices
+
     print(f"[INFO] Vinted: {len(listings)} ofert, {len(comparables)} grup z medianą")
     return listings, comparables
-
-
-if __name__ == "__main__":
-    import sys
-    if len(sys.argv) >= 3 and sys.argv[1] == "ship":
-        print("Wysyłka:", fetch_shipping(sys.argv[2], debug=True))
-        sys.exit(0)
-    ls, comps = fetch_vinted()
-    for k, v in comps.items():
-        print(k, "mediana:", _median(v), "ofert:", len(v))
-    for l in ls[:5]:
-        print(l)
