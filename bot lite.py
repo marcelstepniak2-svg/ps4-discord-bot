@@ -1,5 +1,3 @@
-"""Lekka wersja bota: alerty przez webhook Discorda, bez discord.py, Flaska i asyncio.
-Wymaga tylko biblioteki requests. Ustaw zmienną DISCORD_WEBHOOK_URL."""
 import json
 import os
 import random
@@ -11,25 +9,26 @@ import requests
 
 from vinted import fetch_shipping, fetch_vinted, seller_currency
 
-# --- Konfiguracja ze zmiennych środowiskowych ---
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
-# Tryb "jako bot" (ta sama aplikacja co na Renderze): ustaw DISCORD_TOKEN i ALERT_CHANNEL_ID.
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 ALERT_CHANNEL_ID = os.getenv("ALERT_CHANNEL_ID", "").strip()
+FRIEND_CHANNEL_ID = (os.getenv("FRIEND_CHANNEL_ID", "") or "1579849660699508833").strip()
+
 USE_BOT = bool(DISCORD_TOKEN and ALERT_CHANNEL_ID)
 DISCORD_API = "https://discord.com/api/v10"
-COMMAND_POLL_SECONDS = 10  # jak często bot sprawdza komendę !status
-GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
+COMMAND_POLL_SECONDS = 10
 GATEWAY_URL = os.getenv("GATEWAY_URL", "wss://gateway.discord.gg/?v=10&encoding=json")
 LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "300") or "300")
-MIN_DISCOUNT_RATIO = float(os.getenv("MIN_DISCOUNT_RATIO", "0.30") or "0.30")  # min. 30% taniej niż mediana
-MIN_PROFIT = float(os.getenv("MIN_PROFIT", "15") or "15")  # min. zysk (zł) po odliczeniu ochrony i wysyłki
-SHIPPING_MIN = float(os.getenv("SHIPPING_MIN", "5") or "5")  # wstępna, optymistyczna wysyłka przy pierwszej ocenie
-SHIPPING_ASSUMED = float(os.getenv("SHIPPING_ASSUMED", "15") or "15")  # gdy nie da się odczytać prawdziwej
-MAX_DETAIL_PER_RUN = int(os.getenv("MAX_DETAIL_PER_RUN", "8") or "8")  # ile stron ogłoszeń na przebieg
-DETAIL_PAUSE = float(os.getenv("DETAIL_PAUSE", "2") or "2")  # sekundy przerwy między stronami ogłoszeń
+MIN_DISCOUNT_RATIO = float(os.getenv("MIN_DISCOUNT_RATIO", "0.30") or "0.30")
+MIN_PROFIT = float(os.getenv("MIN_PROFIT", "15") or "15")
+SHIPPING_MIN = float(os.getenv("SHIPPING_MIN", "5") or "5")
+SHIPPING_ASSUMED = float(os.getenv("SHIPPING_ASSUMED", "15") or "15")
+MAX_DETAIL_PER_RUN = int(os.getenv("MAX_DETAIL_PER_RUN", "8") or "8")
+DETAIL_PAUSE = float(os.getenv("DETAIL_PAUSE", "2") or "2")
 
-SEEN_LISTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_listings.json")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SEEN_LISTINGS_FILE = os.path.join(BASE_DIR, "seen_listings.json")
+SEEN_FRIEND_FILE = os.path.join(BASE_DIR, "seen_friend.json")
 
 
 def _median(values: list[float]) -> float:
@@ -38,7 +37,6 @@ def _median(values: list[float]) -> float:
     return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
 
 
-# --- Obsługa deduplikacji ---
 def load_seen_listings(filepath: str = SEEN_LISTINGS_FILE) -> set[str]:
     if not os.path.exists(filepath):
         return set()
@@ -60,15 +58,11 @@ def save_seen_listings(seen_ids: set[str], filepath: str = SEEN_LISTINGS_FILE) -
         print(f"[WARN] Nie udało się zapisać {filepath}: {exc}")
 
 
-# --- Wycena i szacowanie zysku ---
 def evaluate_listing(
     listing: dict[str, Any], comparables: list[float], shipping: float | None = None
 ) -> dict[str, Any] | None:
-    """Zysk = mediana cen innych ofert (tyle weźmiesz przy odsprzedaży)
-    minus to, co płacisz: cena + ochrona kupujących + wysyłka."""
     if not comparables:
         return None
-
     try:
         offer_price = float(listing["price"])
     except (KeyError, ValueError, TypeError):
@@ -80,12 +74,11 @@ def evaluate_listing(
     if median_price <= 0:
         return None
 
-    protected = float(listing.get("protected") or offer_price)  # cena z ochroną kupujących
+    protected = float(listing.get("protected") or offer_price)
     ship = SHIPPING_MIN if shipping is None else float(shipping)
     total_cost = protected + ship
     profit = median_price - total_cost
     discount_ratio = (median_price - offer_price) / median_price
-
     is_deal = discount_ratio >= MIN_DISCOUNT_RATIO and profit >= MIN_PROFIT
 
     return {
@@ -127,7 +120,6 @@ def format_alert_message(eval_data: dict[str, Any]) -> str:
 LAST_RUN: dict = {}
 
 
-# --- Wysyłka alertu ---
 def _bot_headers() -> dict[str, str]:
     return {
         "Authorization": f"Bot {DISCORD_TOKEN}",
@@ -135,23 +127,26 @@ def _bot_headers() -> dict[str, str]:
     }
 
 
-def send_alert(text: str) -> bool:
+def send_alert(text: str, channel_id: str | None = None) -> bool:
+    target_channel = (channel_id or ALERT_CHANNEL_ID).strip()
     try:
-        if USE_BOT:
+        if USE_BOT and target_channel:
             r = requests.post(
-                f"{DISCORD_API}/channels/{ALERT_CHANNEL_ID}/messages",
+                f"{DISCORD_API}/channels/{target_channel}/messages",
                 headers=_bot_headers(), json={"content": text}, timeout=15,
             )
-            if r.status_code == 429:  # limit zapytań: poczekaj i spróbuj raz jeszcze
+            if r.status_code == 429:
                 time.sleep(float(r.json().get("retry_after", 2)) + 0.5)
                 r = requests.post(
-                    f"{DISCORD_API}/channels/{ALERT_CHANNEL_ID}/messages",
+                    f"{DISCORD_API}/channels/{target_channel}/messages",
                     headers=_bot_headers(), json={"content": text}, timeout=15,
                 )
             ok = r.status_code in (200, 201)
-        else:
+        elif WEBHOOK_URL and not channel_id:
             r = requests.post(WEBHOOK_URL, json={"content": text}, timeout=15)
             ok = r.status_code in (200, 204)
+        else:
+            return False
         if ok:
             return True
         print(f"[ERROR] Discord zwrócił {r.status_code}: {r.text[:200]}")
@@ -160,14 +155,11 @@ def send_alert(text: str) -> bool:
     return False
 
 
-# --- Status "online" na Discordzie (połączenie z bramą, wymaga aiohttp) ---
 _FATAL_CLOSE_CODES = {4004, 4010, 4011, 4012, 4013, 4014}
 
 
 def _gateway_thread() -> None:
-    """Trzyma połączenie z Discordem, żeby bot świecił jako online. Nic poza tym nie robi."""
     import asyncio
-
     try:
         import aiohttp
     except ImportError:
@@ -235,7 +227,6 @@ def _gateway_thread() -> None:
     asyncio.run(run())
 
 
-# --- Komenda !status (tylko w trybie bota) ---
 _last_msg_id: str | None = None
 _warned_content = False
 
@@ -258,7 +249,7 @@ def poll_commands() -> None:
     first_poll = _last_msg_id is None
     _last_msg_id = msgs[-1]["id"]
     if first_poll:
-        return  # stare wiadomości ignorujemy
+        return
     for m in msgs:
         if m.get("author", {}).get("bot"):
             continue
@@ -270,98 +261,55 @@ def poll_commands() -> None:
             send_alert(
                 f"Bot działa | Interwał: {LOOP_INTERVAL_SECONDS}s | "
                 f"Ostatni przebieg: {LAST_RUN.get('time', 'jeszcze nie było')} | "
-                f"Ofert: {LAST_RUN.get('offers', 0)} | Zapamiętane: {LAST_RUN.get('seen', 0)}"
+                f"Ofert: {LAST_RUN.get('offers', 0)} | Zapamiętane: {LAST_RUN.get('seen', 0)}",
+                channel_id=ALERT_CHANNEL_ID,
             )
 
 
-# --- Zielona kropka: utrzymywanie połączenia z Discordem (Gateway) ---
-def _presence_thread() -> None:
-    """Trzyma bota jako 'online' w Discordzie. Używa aiohttp, który jest na odbiorniku.
-    Jeśli coś tu zawiedzie, reszta bota (alerty, !status) działa dalej."""
-    try:
-        import asyncio
-        import random
-        import aiohttp
-    except ImportError as exc:
-        print(f"[WARN] Brak modułu ({exc}): bot nie będzie świecił jako online, ale alerty działają.")
-        return
-
-    async def session_loop() -> None:
-        while True:
-            beat_task = None
-            try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.ws_connect(GATEWAY_URL) as ws:
-                        hello = await ws.receive_json()
-                        interval = hello["d"]["heartbeat_interval"] / 1000
-                        seq: dict = {"s": None}
-
-                        async def beat() -> None:
-                            await asyncio.sleep(interval * random.random())
-                            while True:
-                                await ws.send_json({"op": 1, "d": seq["s"]})
-                                await asyncio.sleep(interval)
-
-                        beat_task = asyncio.ensure_future(beat())
-                        await ws.send_json({"op": 2, "d": {
-                            "token": DISCORD_TOKEN,
-                            "intents": 0,
-                            "properties": {"os": "linux", "browser": "ps4-vinted", "device": "ps4-vinted"},
-                            "presence": {"status": "online", "afk": False,
-                                         "activities": [{"name": "okazje na Vinted", "type": 3}]},
-                        }})
-                        async for msg in ws:
-                            if msg.type != aiohttp.WSMsgType.TEXT:
-                                break
-                            data = json.loads(msg.data)
-                            if data.get("s") is not None:
-                                seq["s"] = data["s"]
-                            op = data.get("op")
-                            if op == 1:
-                                await ws.send_json({"op": 1, "d": seq["s"]})
-                            elif op in (7, 9):  # Discord prosi o ponowne połączenie
-                                break
-                            elif op == 0 and data.get("t") == "READY":
-                                print("[INFO] Bot online w Discordzie (zielona kropka).", flush=True)
-            except Exception as exc:
-                print(f"[WARN] Połączenie z Discordem przerwane: {exc}", flush=True)
-            finally:
-                if beat_task is not None:
-                    beat_task.cancel()
-            await asyncio.sleep(15)  # krótka przerwa przed ponownym połączeniem
-
-    try:
-        asyncio.run(session_loop())
-    except Exception as exc:
-        print(f"[WARN] Wątek połączenia zatrzymany: {exc}", flush=True)
-
-
 def run_once() -> None:
-    seen_ids = load_seen_listings()
+    seen_main = load_seen_listings(SEEN_LISTINGS_FILE)
+    seen_friend = load_seen_listings(SEEN_FRIEND_FILE)
     listings, comparables_by_key = fetch_vinted()
-    LAST_RUN.update({"time": time.strftime("%H:%M:%S"), "offers": len(listings), "seen": len(seen_ids)})
-    changed = False
+
+    main_offers = [l for l in listings if l.get("target") != "friend"]
+    LAST_RUN.update({"time": time.strftime("%H:%M:%S"), "offers": len(main_offers), "seen": len(seen_main)})
+
+    changed_main = False
+    changed_friend = False
     details_used = 0
 
     for listing in listings:
         listing_id = str(listing.get("id", "")).strip()
-        sig = str(listing.get("sig", "")).strip()  # tytuł+cena: łapie to samo ogłoszenie wystawione ponownie
-        if not listing_id or listing_id in seen_ids or (sig and sig in seen_ids):
+        sig = str(listing.get("sig", "")).strip()
+        if not listing_id:
+            continue
+
+        is_friend = listing.get("target") == "friend"
+        if is_friend and not FRIEND_CHANNEL_ID:
+            continue
+
+        seen_set = seen_friend if is_friend else seen_main
+        if listing_id in seen_set or (sig and sig in seen_set):
             continue
 
         key = str(listing.get("key", "")).strip()
-        comps = comparables_by_key.get(key, [])
+        tkey = str(listing.get("tkey", "")).strip()
+        if tkey and f"title:{tkey}" in comparables_by_key:
+            comps = comparables_by_key[f"title:{tkey}"]
+        elif key in ("gry_ps4", "friend_xbox_one_series_gry"):
+            comps = []
+        else:
+            comps = comparables_by_key.get(key, [])
 
-        # Etap 1: szybka ocena z optymistyczną wysyłką (tanio, bez wchodzenia na stronę ogłoszenia)
+        target_channel = FRIEND_CHANNEL_ID if is_friend else ALERT_CHANNEL_ID
         evaluation = evaluate_listing(listing, comps)
 
         if evaluation and evaluation["is_deal"]:
             if details_used >= MAX_DETAIL_PER_RUN:
-                continue  # za dużo kandydatów naraz: sprawdzimy w następnym przebiegu
+                continue
             details_used += 1
             time.sleep(DETAIL_PAUSE)
 
-            # Etap 2: prawdziwa cena wysyłki ze strony ogłoszenia
             exact = fetch_shipping(listing_id)
             if exact is not None:
                 evaluation = evaluate_listing(listing, comps, exact)
@@ -372,20 +320,33 @@ def run_once() -> None:
 
             evaluation["seller_ccy"] = seller_currency(listing_id)
             if evaluation["is_deal"]:
-                if send_alert(format_alert_message(evaluation)):
-                    seen_ids.update({listing_id, sig} - {""})
-                    changed = True
+                if send_alert(format_alert_message(evaluation), channel_id=target_channel):
+                    seen_set.update({listing_id, sig} - {""})
+                    if is_friend:
+                        changed_friend = True
+                    else:
+                        changed_main = True
             else:
-                print(f"[INFO] {listing_id}: po doliczeniu wysyłki ({evaluation['shipping']:.2f} zł) zysk "
-                      f"{evaluation['profit']:.2f} zł: pomijam.")
-                seen_ids.update({listing_id, sig} - {""})
-                changed = True
+                print(
+                    f"[INFO] {listing_id}: po doliczeniu wysyłki ({evaluation['shipping']:.2f} zł) "
+                    f"zysk {evaluation['profit']:.2f} zł: pomijam."
+                )
+                seen_set.update({listing_id, sig} - {""})
+                if is_friend:
+                    changed_friend = True
+                else:
+                    changed_main = True
         else:
-            seen_ids.update({listing_id, sig} - {""})
-            changed = True
+            seen_set.update({listing_id, sig} - {""})
+            if is_friend:
+                changed_friend = True
+            else:
+                changed_main = True
 
-    if changed:
-        save_seen_listings(seen_ids)
+    if changed_main:
+        save_seen_listings(seen_main, SEEN_LISTINGS_FILE)
+    if changed_friend:
+        save_seen_listings(seen_friend, SEEN_FRIEND_FILE)
 
 
 def main() -> None:
