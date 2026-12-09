@@ -29,6 +29,18 @@ DETAIL_PAUSE = float(os.getenv("DETAIL_PAUSE", "2") or "2")
 # a ceny wywoławcze są zwykle zawyżone. 0.25 = cena, poniżej której jest 25% ofert. 0.5 = zwykła mediana.
 MARKET_PERCENTILE = float(os.getenv("MARKET_PERCENTILE", "0.25") or "0.25")
 MIN_COMPS = int(os.getenv("MIN_COMPS", "5") or "5")  # min. liczba ofert do porównania, inaczej nie oceniamy
+# Kanał kolegi: luźniejsze progi, żeby łapać "perełki" (zmienisz zmiennymi środowiskowymi FRIEND_*)
+FRIEND_MIN_COMPS = int(os.getenv("FRIEND_MIN_COMPS", "3") or "3")
+FRIEND_MIN_PROFIT = float(os.getenv("FRIEND_MIN_PROFIT", "10") or "10")
+FRIEND_MIN_DISCOUNT = float(os.getenv("FRIEND_MIN_DISCOUNT", "0.25") or "0.25")
+FRIEND_PERCENTILE = float(os.getenv("FRIEND_PERCENTILE", "0.35") or "0.35")
+# Wysyłka zakładana dla konsol, gdy nie uda się jej odczytać (konsola jest cięższa niż gra).
+SHIPPING_ASSUMED_CAP = float(os.getenv("SHIPPING_ASSUMED_CAP", "20") or "20")
+# Ogólne wyszukiwania (różne gry naraz): mediana całej grupy nic nie mówi, liczy się tylko grupa po tytule.
+GENERIC_KEYS = {
+    "gry_ps4", "gry_ps4_likwidacja_kolekcji",
+    "friend_xbox_one_series_gry", "friend_xbox_gry_2", "friend_xbox_gry_series_x",
+}
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SEEN_LISTINGS_FILE = os.path.join(BASE_DIR, "seen_listings.json")
@@ -52,8 +64,8 @@ def _percentile(values: list[float], q: float) -> float:
     return v[lo] + (v[hi] - v[lo]) * (pos - lo)
 
 
-def _market_price(values: list[float]) -> float:
-    return _percentile(values, MARKET_PERCENTILE)
+def _market_price(values: list[float], q: float | None = None) -> float:
+    return _percentile(values, MARKET_PERCENTILE if q is None else q)
 
 
 def load_seen_listings(filepath: str = SEEN_LISTINGS_FILE) -> set[str]:
@@ -80,7 +92,9 @@ def save_seen_listings(seen_ids: set[str], filepath: str = SEEN_LISTINGS_FILE) -
 def evaluate_listing(
     listing: dict[str, Any], comparables: list[float], shipping: float | None = None
 ) -> dict[str, Any] | None:
-    if len(comparables) < MIN_COMPS:
+    """Zysk = cena rynkowa (dolny percentyl cen ofert) minus to, co płacisz: cena + ochrona + wysyłka."""
+    is_friend = listing.get("target") == "friend"
+    if len(comparables) < (FRIEND_MIN_COMPS if is_friend else MIN_COMPS):
         return None
     try:
         offer_price = float(listing["price"])
@@ -89,16 +103,18 @@ def evaluate_listing(
     if offer_price <= 0:
         return None
 
-    median_price = float(_market_price(comparables))  # nazwa pola zostaje, ale to cena rynkowa (dolny percentyl)
-    if median_price <= 0:
+    market = float(_market_price(comparables, FRIEND_PERCENTILE if is_friend else MARKET_PERCENTILE))
+    if market <= 0:
         return None
 
     protected = float(listing.get("protected") or offer_price)
     ship = SHIPPING_MIN if shipping is None else float(shipping)
     total_cost = protected + ship
-    profit = median_price - total_cost
-    discount_ratio = (median_price - offer_price) / median_price
-    is_deal = discount_ratio >= MIN_DISCOUNT_RATIO and profit >= MIN_PROFIT
+    profit = market - total_cost
+    discount_ratio = (market - offer_price) / market
+    min_discount = FRIEND_MIN_DISCOUNT if is_friend else MIN_DISCOUNT_RATIO
+    min_profit = FRIEND_MIN_PROFIT if is_friend else MIN_PROFIT
+    is_deal = discount_ratio >= min_discount and profit >= min_profit
 
     return {
         "id": str(listing.get("id", "")),
@@ -109,34 +125,72 @@ def evaluate_listing(
         "shipping_exact": False,
         "total_cost": total_cost,
         "currency": str(listing.get("currency", "PLN")),
-        "median_price": median_price,
+        "median_price": market,  # nazwa pola zostaje, ale to cena rynkowa
         "real_median": float(_median(comparables)),
         "n_comps": len(comparables),
         "cheapest": sorted(comparables)[:4],
         "profit": profit,
+        "min_discount": min_discount,
         "discount_ratio": discount_ratio,
         "url": str(listing.get("url", "")),
         "is_deal": is_deal,
     }
 
 
+def evaluate_cap(listing: dict[str, Any], shipping: float | None = None) -> dict[str, Any]:
+    """Tryb limitu (np. Xbox One S do 220 zł z dostawą): okazja, gdy cena + ochrona + wysyłka mieści się w limicie."""
+    price = float(listing.get("price") or 0)
+    protected = float(listing.get("protected") or price)
+    ship = SHIPPING_MIN if shipping is None else float(shipping)
+    total = protected + ship
+    cap = float(listing["max_total"])
+    return {
+        "id": str(listing.get("id", "")),
+        "title": str(listing.get("title", "Bez tytułu")),
+        "offer_price": price,
+        "protected": protected,
+        "shipping": ship,
+        "shipping_exact": False,
+        "total_cost": total,
+        "currency": str(listing.get("currency", "PLN")),
+        "url": str(listing.get("url", "")),
+        "cap_mode": True,
+        "max_total": cap,
+        "is_deal": price > 0 and total <= cap,
+    }
+
+
 def format_alert_message(eval_data: dict[str, Any]) -> str:
     cur = eval_data["currency"]
     ship_note = "z ogłoszenia" if eval_data["shipping_exact"] else "NIE UDAŁO SIĘ ODCZYTAĆ, zakładam"
-    lines = [
-        f"**Potencjalna okazja:** {eval_data['title']}",
-        f"• Cena oferty: **{eval_data['offer_price']:.2f} {cur}** (z ochroną: {eval_data['protected']:.2f} {cur})",
-        f"• Wysyłka ({ship_note}): **{eval_data['shipping']:.2f} {cur}**",
-        f"• Razem płacisz: **{eval_data['total_cost']:.2f} {cur}**",
-        f"• Cena rynkowa (dolny kwartyl cen ofert): **{eval_data['median_price']:.2f} {cur}**",
-        f"• Porównano z {eval_data['n_comps']} ofertami, najtańsze: "
-        + ", ".join(f"{x:.0f}" for x in eval_data["cheapest"])
-        + f" | mediana ofert: {eval_data['real_median']:.0f}",
-        f"• Szacowany zysk po odsprzedaży za cenę rynkową: **{eval_data['profit']:.2f} {cur}** (-{eval_data['discount_ratio'] * 100:.0f}% względem ceny rynkowej)",
-    ]
     ccy = eval_data.get("seller_ccy")
+    abroad = None
     if ccy and ccy != "PLN":
-        lines.append(f"• UWAGA: sprzedawca zza granicy (oferta w {ccy}), wysyłka międzynarodowa może być droższa")
+        abroad = f"• UWAGA: sprzedawca zza granicy (oferta w {ccy}), wysyłka międzynarodowa może być droższa"
+
+    if eval_data.get("cap_mode"):
+        left = eval_data["max_total"] - eval_data["total_cost"]
+        lines = [
+            f"**Okazja w limicie:** {eval_data['title']}",
+            f"• Cena oferty: **{eval_data['offer_price']:.2f} {cur}** (z ochroną: {eval_data['protected']:.2f} {cur})",
+            f"• Wysyłka ({ship_note}): **{eval_data['shipping']:.2f} {cur}**",
+            f"• Razem z dostawą: **{eval_data['total_cost']:.2f} {cur}** (limit: do {eval_data['max_total']:.0f} {cur}, zostaje {left:.2f} {cur})",
+        ]
+    else:
+        lines = [
+            f"**Potencjalna okazja:** {eval_data['title']}",
+            f"• Cena oferty: **{eval_data['offer_price']:.2f} {cur}** (z ochroną: {eval_data['protected']:.2f} {cur})",
+            f"• Wysyłka ({ship_note}): **{eval_data['shipping']:.2f} {cur}**",
+            f"• Razem płacisz: **{eval_data['total_cost']:.2f} {cur}**",
+            f"• Cena rynkowa (dolny percentyl cen ofert): **{eval_data['median_price']:.2f} {cur}**",
+            f"• Porównano z {eval_data['n_comps']} ofertami, najtańsze: "
+            + ", ".join(f"{x:.0f}" for x in eval_data["cheapest"])
+            + f" | mediana ofert: {eval_data['real_median']:.0f}",
+            f"• Szacowany zysk po odsprzedaży za cenę rynkową: **{eval_data['profit']:.2f} {cur}** "
+            f"(-{eval_data['discount_ratio'] * 100:.0f}% względem ceny rynkowej)",
+        ]
+    if abroad:
+        lines.append(abroad)
     if eval_data["url"]:
         lines.append(f"• Link: {eval_data['url']}")
     return "\n".join(lines)
@@ -299,9 +353,10 @@ def run_once() -> None:
     main_offers = [l for l in listings if l.get("target") != "friend"]
     LAST_RUN.update({"time": time.strftime("%H:%M:%S"), "offers": len(main_offers), "seen": len(seen_main)})
 
-    changed_main = False
-    changed_friend = False
+    changed = {"main": False, "friend": False}
     details_used = 0
+    stats = {"nowe": 0, "bez porównań": 0, "za mała zniżka": 0, "za mały zysk": 0,
+             "ponad limit": 0, "sprawdzono wysyłkę": 0, "alerty": 0}
 
     for listing in listings:
         listing_id = str(listing.get("id", "")).strip()
@@ -312,65 +367,82 @@ def run_once() -> None:
         is_friend = listing.get("target") == "friend"
         if is_friend and not FRIEND_CHANNEL_ID:
             continue
+        side = "friend" if is_friend else "main"
 
         seen_set = seen_friend if is_friend else seen_main
         if listing_id in seen_set or (sig and sig in seen_set):
             continue
 
+        def mark_seen() -> None:
+            seen_set.update({listing_id, sig} - {""})
+            changed[side] = True
+
         key = str(listing.get("key", "")).strip()
         tkey = str(listing.get("tkey", "")).strip()
         if tkey and f"title:{tkey}" in comparables_by_key:
             comps = comparables_by_key[f"title:{tkey}"]
-        elif key in ("gry_ps4", "friend_xbox_one_series_gry"):
+        elif key in GENERIC_KEYS:
             comps = []
         else:
             comps = comparables_by_key.get(key, [])
 
         target_channel = FRIEND_CHANNEL_ID if is_friend else ALERT_CHANNEL_ID
-        evaluation = evaluate_listing(listing, comps)
+        stats["nowe"] += 1
+        cap_mode = bool(listing.get("max_total"))
 
-        if evaluation and evaluation["is_deal"]:
-            if details_used >= MAX_DETAIL_PER_RUN:
+        # Etap 1: szybka ocena z optymistyczną wysyłką (bez wchodzenia na stronę ogłoszenia)
+        if cap_mode:
+            evaluation = evaluate_cap(listing)
+        else:
+            evaluation = evaluate_listing(listing, comps)
+            if evaluation is None:
+                # za mało porównań: NIE oznaczamy jako widziane, ocenimy ponownie przy kolejnym przebiegu
+                stats["bez porównań"] += 1
                 continue
+
+        if evaluation["is_deal"]:
+            if details_used >= MAX_DETAIL_PER_RUN:
+                continue  # za dużo kandydatów naraz: sprawdzimy w następnym przebiegu
             details_used += 1
+            stats["sprawdzono wysyłkę"] += 1
             time.sleep(DETAIL_PAUSE)
 
+            # Etap 2: prawdziwa cena wysyłki ze strony ogłoszenia
             exact = fetch_shipping(listing_id)
-            if exact is not None:
-                evaluation = evaluate_listing(listing, comps, exact)
-                evaluation["shipping_exact"] = True
+            fallback = SHIPPING_ASSUMED_CAP if cap_mode else SHIPPING_ASSUMED
+            ship_value = exact if exact is not None else fallback
+            if cap_mode:
+                evaluation = evaluate_cap(listing, ship_value)
             else:
-                evaluation = evaluate_listing(listing, comps, SHIPPING_ASSUMED)
-                evaluation["shipping_exact"] = False
-
+                evaluation = evaluate_listing(listing, comps, ship_value)
+            evaluation["shipping_exact"] = exact is not None
             evaluation["seller_ccy"] = seller_currency(listing_id)
+
             if evaluation["is_deal"]:
                 if send_alert(format_alert_message(evaluation), channel_id=target_channel):
-                    seen_set.update({listing_id, sig} - {""})
-                    if is_friend:
-                        changed_friend = True
-                    else:
-                        changed_main = True
+                    stats["alerty"] += 1
+                    mark_seen()
             else:
                 print(
                     f"[INFO] {listing_id}: po doliczeniu wysyłki ({evaluation['shipping']:.2f} zł) "
-                    f"zysk {evaluation['profit']:.2f} zł: pomijam."
+                    f"nie spełnia warunków: pomijam."
                 )
-                seen_set.update({listing_id, sig} - {""})
-                if is_friend:
-                    changed_friend = True
-                else:
-                    changed_main = True
+                mark_seen()
         else:
-            seen_set.update({listing_id, sig} - {""})
-            if is_friend:
-                changed_friend = True
+            if cap_mode:
+                stats["ponad limit"] += 1
+            elif evaluation["discount_ratio"] < evaluation["min_discount"]:
+                stats["za mała zniżka"] += 1
             else:
-                changed_main = True
+                stats["za mały zysk"] += 1
+            mark_seen()
 
-    if changed_main:
+    if stats["nowe"]:
+        print("[INFO] Ocena nowych ofert: " + " | ".join(f"{k}: {v}" for k, v in stats.items()), flush=True)
+
+    if changed["main"]:
         save_seen_listings(seen_main, SEEN_LISTINGS_FILE)
-    if changed_friend:
+    if changed["friend"]:
         save_seen_listings(seen_friend, SEEN_FRIEND_FILE)
 
 
