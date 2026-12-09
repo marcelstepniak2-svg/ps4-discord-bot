@@ -69,6 +69,37 @@ FRIEND_SEARCHES: dict[str, Any] = {
     },
 }
 
+# --- Konsole Xbox: alert, gdy cena + ochrona + wysyłka mieści się w limicie kolegi ---
+XBOX_CONSOLE_EXCLUDE = [
+    "atrapa", "na czesci", "czesci", "uszkodz", "zepsut", "nie dziala", "niedziala",
+    "tylko pad", "sam pad", "tylko kontroler", "samo pudel", "puste pudel", "pusty", "pusta",
+    "okladk", "naklejk", "skin", "stojak", "uchwyt", "ladowark", "stacja ladowania", "bez konsoli",
+]
+
+
+def _console(q: str, must: list[str], min_price: int, max_total: int) -> dict[str, Any]:
+    return {
+        "q": q, "must": must, "min_price": min_price, "max_price": max_total,
+        "max_total": max_total, "pages": 2, "exclude": XBOX_CONSOLE_EXCLUDE,
+    }
+
+
+XBOX_PAD_EXCLUDE = [
+    "na czesci", "czesci", "uszkodz", "zepsut", "dryf", "drift", "nie dziala", "niedziala",
+    "okladk", "naklejk", "skin", "nakladk", "gripy", "etui", "ladowark", "stacja ladowania",
+]
+XBOX_PAD = {"min_price": 40, "max_price": 300, "exclude": XBOX_PAD_EXCLUDE, "pages": 2}
+
+FRIEND_SEARCHES.update({
+    "friend_console_xbox_one_s": _console("xbox one s", ["xbox one s|xbox one slim"], 100, 220),
+    "friend_console_xbox_one_x": _console("xbox one x", ["xbox one x|xbox onex"], 180, 400),
+    "friend_console_xbox_series_s": _console("xbox series s", ["xbox series s|series s"], 250, 600),
+    "friend_pad_xbox_one": {"q": "pad xbox one", "must": ["pad|kontroler|controller", "xbox"], **XBOX_PAD},
+    "friend_pad_xbox_series": {"q": "kontroler xbox series", "must": ["pad|kontroler|controller", "xbox"], **XBOX_PAD},
+    "friend_xbox_gry_2": {"q": "gra xbox one", "pages": 2, **XBOX_MODERN_GAME},
+    "friend_xbox_gry_series_x": {"q": "gra xbox series x", "pages": 2, **XBOX_MODERN_GAME},
+})
+
 PROTECTION_FIXED = float(os.getenv("PROTECTION_FIXED", "0.70") or "0.70")
 PROTECTION_RATE = float(os.getenv("PROTECTION_RATE", "0.05") or "0.05")
 SHIPPING_COST = float(os.getenv("SHIPPING_COST", "9.0") or "9.0")
@@ -241,13 +272,13 @@ def _full_url(raw: Any, item_id: str) -> str:
     return f"{BASE_URL}/items/{item_id}"
 
 
-def _search(session: requests.Session, query: str, max_price: Any = MAX_PRICE) -> list[dict[str, Any]] | None:
+def _search(session: requests.Session, query: str, max_price: Any = MAX_PRICE, page: int = 1) -> list[dict[str, Any]] | None:
     global _debug_done
     params: dict[str, Any] = {
         "search_text": query,
         "order": "newest_first",
         "per_page": PER_PAGE,
-        "page": 1,
+        "page": page,
     }
     if max_price:
         params["price_to"] = max_price
@@ -297,17 +328,32 @@ def seller_currency(item_id: str) -> str | None:
     return _seller_ccy.get(str(item_id))
 
 
+def _json_object_at(t: str, start: int) -> str:
+    """Zwraca obiekt JSON zaczynający się na pozycji start (od '{' do pasującego '}')."""
+    depth = 0
+    for i in range(start, min(len(t), start + 1500)):
+        c = t[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return t[start: i + 1]
+    return t[start: start + 600]
+
+
 def _shipping_from_html(html: str) -> tuple[float | None, list[str]]:
     t = html.replace('\\"', '"').replace("\\u0022", '"').replace("\\/", "/")
+    # Strona ma kilka obiektów "shipping" (np. dostawa i odbiór osobisty za 0 zł).
+    # Bierzemy najniższą cenę DODATNIĄ z każdego obiektu osobno; samo 0 uznajemy za brak danych.
     exact: list[float] = []
-    for m in re.finditer(r'"shipping"\s*:\s*\{"type"\s*:\s*"shipping"', t):
-        window = t[m.start(): m.start() + 600]
-        if re.search(r'"isFree"\s*:\s*true', window):
-            exact.append(0.0)
-            continue
-        pm = re.search(r'"finalPrice"\s*:\s*\{[^{}]*?"amount"\s*:\s*"?(\d+(?:[.,]\d+)?)', window)
+    for m in re.finditer(r'"shipping"\s*:\s*(?=\{"type"\s*:\s*"shipping")', t):
+        obj = _json_object_at(t, m.end())
+        pm = re.search(r'"finalPrice"\s*:\s*\{[^{}]*?"amount"\s*:\s*"?(\d+(?:[.,]\d+)?)', obj)
         if pm:
-            exact.append(float(pm.group(1).replace(",", ".")))
+            v = float(pm.group(1).replace(",", "."))
+            if v > 0:
+                exact.append(v)
     snippets0: list[str] = []
     if exact:
         return min(exact), snippets0
@@ -387,11 +433,18 @@ def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
         for key, spec in mapping.items():
             cfg = _spec(spec)
             query = cfg["q"]
+            items: list[dict[str, Any]] | None = []
             try:
-                items = _search(session, query, cfg["max_price"])
-                if items is None:
-                    session = _new_session()
-                    items = _search(session, query, cfg["max_price"])
+                for page in range(1, int(cfg.get("pages", 1)) + 1):
+                    chunk = _search(session, query, cfg["max_price"], page)
+                    if chunk is None:
+                        session = _new_session()
+                        chunk = _search(session, query, cfg["max_price"], page)
+                    if not chunk:
+                        break
+                    items.extend(chunk)
+                    if page < int(cfg.get("pages", 1)):
+                        time.sleep(PAUSE_BETWEEN)
             except requests.RequestException as exc:
                 print(f"[ERROR] Błąd sieci dla '{query}': {exc}")
                 items = None
@@ -436,6 +489,7 @@ def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
                         "price": price,
                         "protected": round(with_protection, 2),
                         "total_cost": total_cost,
+                        "max_total": cfg.get("max_total"),
                         "currency": "PLN",
                         "url": _full_url(it.get("url") or it.get("path"), item_id),
                     }
@@ -456,3 +510,32 @@ def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
 
     print(f"[INFO] Vinted: {len(listings)} ofert, {len(comparables)} grup z medianą")
     return listings, comparables
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) >= 3 and sys.argv[1] == "ship":
+        print("Wysyłka:", fetch_shipping(sys.argv[2], debug=True))
+        sys.exit(0)
+    if len(sys.argv) >= 3 and sys.argv[1] == "shipdump":
+        # python3 vinted.py shipdump ID [cena] [s1|s2|s3|t]
+        sess = _new_session()
+        r = sess.get(f"{BASE_URL}/items/{sys.argv[2]}", headers={"Accept": "text/html,application/xhtml+xml"}, timeout=25)
+        t = _normalize_page(r.text)
+        mode = sys.argv[4] if len(sys.argv) >= 5 else ""
+        print("kod:", r.status_code, "| rozmiar:", len(t), "| waluta sprzedawcy:", _seller_currency_from_html(t))
+        ms = list(re.finditer(r'"shipping"\s*:\s*(?=\{"type"\s*:\s*"shipping")', t))
+        print(f"obiektów 'shipping': {len(ms)}")
+        for i, m in enumerate(ms, 1):
+            if mode == f"s{i}" or not mode:
+                print(f"--- shipping nr {i} ---")
+                print(_json_object_at(t, m.end())[:500])
+        if mode == "t":
+            m = re.search(r'"totalAmount"', t)
+            if m:
+                print(t[max(0, m.start() - 100): m.end() + 800])
+        sys.exit(0)
+    ls, comps = fetch_vinted()
+    for k, v in comps.items():
+        print(k, "mediana:", _median(v), "ofert:", len(v))
