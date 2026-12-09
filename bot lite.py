@@ -90,7 +90,10 @@ def save_seen_listings(seen_ids: set[str], filepath: str = SEEN_LISTINGS_FILE) -
 
 
 def evaluate_listing(
-    listing: dict[str, Any], comparables: list[float], shipping: float | None = None
+    listing: dict[str, Any],
+    comparables: list[float],
+    shipping: float | None = None,
+    shipping_exact: bool = False,
 ) -> dict[str, Any] | None:
     """Zysk = cena rynkowa (dolny percentyl cen ofert) minus to, co płacisz: cena + ochrona + wysyłka."""
     is_friend = listing.get("target") == "friend"
@@ -122,10 +125,10 @@ def evaluate_listing(
         "offer_price": offer_price,
         "protected": protected,
         "shipping": ship,
-        "shipping_exact": False,
+        "shipping_exact": bool(shipping_exact),
         "total_cost": total_cost,
         "currency": str(listing.get("currency", "PLN")),
-        "median_price": market,  # nazwa pola zostaje, ale to cena rynkowa
+        "median_price": market,
         "real_median": float(_median(comparables)),
         "n_comps": len(comparables),
         "cheapest": sorted(comparables)[:4],
@@ -137,7 +140,11 @@ def evaluate_listing(
     }
 
 
-def evaluate_cap(listing: dict[str, Any], shipping: float | None = None) -> dict[str, Any]:
+def evaluate_cap(
+    listing: dict[str, Any],
+    shipping: float | None = None,
+    shipping_exact: bool = False,
+) -> dict[str, Any]:
     """Tryb limitu (np. Xbox One S do 220 zł z dostawą): okazja, gdy cena + ochrona + wysyłka mieści się w limicie."""
     price = float(listing.get("price") or 0)
     protected = float(listing.get("protected") or price)
@@ -150,7 +157,7 @@ def evaluate_cap(listing: dict[str, Any], shipping: float | None = None) -> dict
         "offer_price": price,
         "protected": protected,
         "shipping": ship,
-        "shipping_exact": False,
+        "shipping_exact": bool(shipping_exact),
         "total_cost": total,
         "currency": str(listing.get("currency", "PLN")),
         "url": str(listing.get("url", "")),
@@ -182,12 +189,9 @@ def format_alert_message(eval_data: dict[str, Any]) -> str:
             f"• Cena oferty: **{eval_data['offer_price']:.2f} {cur}** (z ochroną: {eval_data['protected']:.2f} {cur})",
             f"• Wysyłka ({ship_note}): **{eval_data['shipping']:.2f} {cur}**",
             f"• Razem płacisz: **{eval_data['total_cost']:.2f} {cur}**",
-            f"• Cena rynkowa (dolny percentyl cen ofert): **{eval_data['median_price']:.2f} {cur}**",
-            f"• Porównano z {eval_data['n_comps']} ofertami, najtańsze: "
-            + ", ".join(f"{x:.0f}" for x in eval_data["cheapest"])
-            + f" | mediana ofert: {eval_data['real_median']:.0f}",
-            f"• Szacowany zysk po odsprzedaży za cenę rynkową: **{eval_data['profit']:.2f} {cur}** "
-            f"(-{eval_data['discount_ratio'] * 100:.0f}% względem ceny rynkowej)",
+            f"• Mediana cen innych ofert: **{eval_data['median_price']:.2f} {cur}**",
+            f"• Szacowany zysk po odsprzedaży za medianę: **{eval_data['profit']:.2f} {cur}** "
+            f"(-{eval_data['discount_ratio'] * 100:.0f}% względem mediany)",
         ]
     if abroad:
         lines.append(abroad)
@@ -411,11 +415,11 @@ def run_once() -> None:
             exact = fetch_shipping(listing_id)
             fallback = SHIPPING_ASSUMED_CAP if cap_mode else SHIPPING_ASSUMED
             ship_value = exact if exact is not None else fallback
+            is_exact = exact is not None
             if cap_mode:
-                evaluation = evaluate_cap(listing, ship_value)
+                evaluation = evaluate_cap(listing, ship_value, shipping_exact=is_exact)
             else:
-                evaluation = evaluate_listing(listing, comps, ship_value)
-            evaluation["shipping_exact"] = exact is not None
+                evaluation = evaluate_listing(listing, comps, ship_value, shipping_exact=is_exact)
             evaluation["seller_ccy"] = seller_currency(listing_id)
 
             if evaluation["is_deal"]:
@@ -431,7 +435,7 @@ def run_once() -> None:
         else:
             if cap_mode:
                 stats["ponad limit"] += 1
-            elif evaluation["discount_ratio"] < evaluation["min_discount"]:
+            elif evaluation.get("discount_ratio", 0.0) < evaluation.get("min_discount", MIN_DISCOUNT_RATIO):
                 stats["za mała zniżka"] += 1
             else:
                 stats["za mały zysk"] += 1
