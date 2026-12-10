@@ -342,21 +342,31 @@ def _json_object_at(t: str, start: int) -> str:
     return t[start: start + 600]
 
 
-def _shipping_from_html(html: str) -> tuple[float | None, list[str]]:
+def _shipping_details(html: str) -> tuple[float | None, str, list[str]]:
     t = html.replace('\\"', '"').replace("\\u0022", '"').replace("\\/", "/")
-    # Strona ma kilka obiektów "shipping" (np. dostawa i odbiór osobisty za 0 zł).
-    # Bierzemy najniższą cenę DODATNIĄ z każdego obiektu osobno; samo 0 uznajemy za brak danych.
-    exact: list[float] = []
+    # Strona ma obiekty "shipping" z polami originalPrice (katalogowa) i finalPrice (po zniżce).
+    # finalPrice > 0: bierzemy ją. finalPrice = 0 przy originalPrice > 0 to zniżka (np. "deliveryType: all"),
+    # której nie możemy potwierdzić, więc ostrożnie liczymy cenę katalogową i oznaczamy to w notatce.
+    finals: list[float] = []
+    originals: list[float] = []
     for m in re.finditer(r'"shipping"\s*:\s*(?=\{"type"\s*:\s*"shipping")', t):
         obj = _json_object_at(t, m.end())
-        pm = re.search(r'"finalPrice"\s*:\s*\{[^{}]*?"amount"\s*:\s*"?(\d+(?:[.,]\d+)?)', obj)
-        if pm:
-            v = float(pm.group(1).replace(",", "."))
-            if v > 0:
-                exact.append(v)
+        fm = re.search(r'"finalPrice"\s*:\s*\{[^{}]*?"amount"\s*:\s*"?(\d+(?:[.,]\d+)?)', obj)
+        om = re.search(r'"originalPrice"\s*:\s*\{[^{}]*?"amount"\s*:\s*"?(\d+(?:[.,]\d+)?)', obj)
+        fv = float(fm.group(1).replace(",", ".")) if fm else 0.0
+        ov = float(om.group(1).replace(",", ".")) if om else 0.0
+        if fv > 0:
+            finals.append(fv)
+        elif ov > 0:
+            originals.append(ov)
+    if finals:
+        return min(finals), "", []
+    if originals:
+        return min(originals), "strona pokazuje wysyłkę 0 zł po zniżce, liczę cenę katalogową (sprawdź w koszyku)", []
+    exact: list[float] = []
     snippets0: list[str] = []
     if exact:
-        return min(exact), snippets0
+        return min(exact), "", snippets0
     patterns = [
         r'"[A-Za-z_]*[Ss]hipp?ing[A-Za-z_]*"\s*:\s*\{[^{}]{0,200}?"(?:amount|value)"\s*:\s*"?(\d+(?:[.,]\d+)?)',
         r'"[A-Za-z_]*[Ss]hipp?ing_?[A-Za-z_]*(?:[Pp]rice|[Cc]ost|[Ff]ee)[A-Za-z_]*"\s*:\s*"?(\d+(?:[.,]\d+)?)',
@@ -376,7 +386,20 @@ def _shipping_from_html(html: str) -> tuple[float | None, list[str]]:
         snippets.append(t[max(0, m.start() - 60): m.end() + 140].replace("\n", " "))
         if len(snippets) >= 4:
             break
-    return (min(found) if found else None), snippets
+    return (min(found) if found else None), "", snippets
+
+
+def _shipping_from_html(html: str) -> tuple[float | None, list[str]]:
+    value, _note, snippets = _shipping_details(html)
+    return value, snippets
+
+
+_ship_note: dict[str, str] = {}
+
+
+def shipping_note(item_id: str) -> str:
+    """Dopisek do alertu o tym, jak policzono wysyłkę (puste, gdy zwykła cena)."""
+    return _ship_note.get(str(item_id), "")
 
 
 def fetch_shipping(item_id: str, debug: bool = False) -> float | None:
@@ -399,7 +422,8 @@ def fetch_shipping(item_id: str, debug: bool = False) -> float | None:
             if r.status_code != 200:
                 print(f"[WARN] Strona ogłoszenia {item_id}: kod {r.status_code}")
                 return None
-            value, snippets = _shipping_from_html(r.text)
+            value, note, snippets = _shipping_details(r.text)
+            _ship_note[item_id] = note
             _seller_ccy[item_id] = _seller_currency_from_html(_normalize_page(r.text))
             if value is None or SHIPPING_DEBUG or debug:
                 print(f"[DEBUG] Wysyłka {item_id}: {value} | rozmiar strony {len(r.text)} B")
