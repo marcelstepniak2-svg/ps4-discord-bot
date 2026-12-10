@@ -7,7 +7,7 @@ from typing import Any
 
 import requests
 
-from vinted import fetch_shipping, fetch_vinted, seller_currency
+from vinted import fetch_shipping, fetch_vinted, seller_currency, shipping_note
 
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
@@ -196,6 +196,8 @@ def format_alert_message(eval_data: dict[str, Any]) -> str:
             f"• Szacowany zysk po odsprzedaży za cenę rynkową: **{eval_data['profit']:.2f} {cur}** "
             f"(-{eval_data['discount_ratio'] * 100:.0f}% względem ceny rynkowej)",
         ]
+    if eval_data.get("ship_note"):
+        lines.append(f"• UWAGA: {eval_data['ship_note']}")
     if abroad:
         lines.append(abroad)
     if eval_data["url"]:
@@ -424,6 +426,7 @@ def run_once() -> None:
             else:
                 evaluation = evaluate_listing(listing, comps, ship_value, shipping_exact=is_exact)
             evaluation["seller_ccy"] = seller_currency(listing_id)
+            evaluation["ship_note"] = shipping_note(listing_id)
 
             if evaluation["is_deal"]:
                 if send_alert(format_alert_message(evaluation), channel_id=target_channel):
