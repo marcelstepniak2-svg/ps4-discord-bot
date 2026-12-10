@@ -128,7 +128,7 @@ def evaluate_listing(
         "shipping_exact": bool(shipping_exact),
         "total_cost": total_cost,
         "currency": str(listing.get("currency", "PLN")),
-        "median_price": market,
+        "median_price": market,  # nazwa pola zostaje, ale to cena rynkowa
         "real_median": float(_median(comparables)),
         "n_comps": len(comparables),
         "cheapest": sorted(comparables)[:4],
@@ -189,9 +189,12 @@ def format_alert_message(eval_data: dict[str, Any]) -> str:
             f"• Cena oferty: **{eval_data['offer_price']:.2f} {cur}** (z ochroną: {eval_data['protected']:.2f} {cur})",
             f"• Wysyłka ({ship_note}): **{eval_data['shipping']:.2f} {cur}**",
             f"• Razem płacisz: **{eval_data['total_cost']:.2f} {cur}**",
-            f"• Mediana cen innych ofert: **{eval_data['median_price']:.2f} {cur}**",
-            f"• Szacowany zysk po odsprzedaży za medianę: **{eval_data['profit']:.2f} {cur}** "
-            f"(-{eval_data['discount_ratio'] * 100:.0f}% względem mediany)",
+            f"• Cena rynkowa (dolny percentyl cen ofert): **{eval_data['median_price']:.2f} {cur}**",
+            f"• Porównano z {eval_data['n_comps']} ofertami, najtańsze: "
+            + ", ".join(f"{x:.0f}" for x in eval_data["cheapest"])
+            + f" | mediana ofert: {eval_data['real_median']:.0f}",
+            f"• Szacowany zysk po odsprzedaży za cenę rynkową: **{eval_data['profit']:.2f} {cur}** "
+            f"(-{eval_data['discount_ratio'] * 100:.0f}% względem ceny rynkowej)",
         ]
     if abroad:
         lines.append(abroad)
