@@ -536,6 +536,31 @@ if __name__ == "__main__":
             if m:
                 print(t[max(0, m.start() - 100): m.end() + 800])
         sys.exit(0)
+    if len(sys.argv) >= 2 and sys.argv[1] == "shipscan":
+        # przegląd wysyłki w kilku ofertach naraz: python3 vinted.py shipscan [ile] ["zapytanie"]
+        n = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 6
+        query = sys.argv[3] if len(sys.argv) >= 4 else "gta 5 ps4"
+        sess = _new_session()
+        for it in (_search(sess, query, 80) or [])[:n]:
+            iid = str(it.get("id"))
+            r = sess.get(f"{BASE_URL}/items/{iid}", headers={"Accept": "text/html,application/xhtml+xml"}, timeout=25)
+            t = _normalize_page(r.text)
+            parts = []
+            for m in re.finditer(r'"shipping"\s*:\s*(?=\{"type"\s*:\s*"shipping")', t):
+                o = _json_object_at(t, m.end())
+                g = lambda p: (re.search(p, o).group(1) if re.search(p, o) else "-")
+                parts.append(
+                    "orig=" + g(r'"originalPrice"\s*:\s*\{[^{}]*?"amount"\s*:\s*"?([\d.,]+)')
+                    + " final=" + g(r'"finalPrice"\s*:\s*\{[^{}]*?"amount"\s*:\s*"?([\d.,]+)')
+                    + " free=" + g(r'"isFree"\s*:\s*(true|false)')
+                    + " typ=" + g(r'"deliveryType"\s*:\s*("[^"]*"|null)')
+                )
+            words = {w: len(re.findall(w, t, re.I)) for w in ("inpost", "paczkomat", "orlen", "dpd", "poczta polska")}
+            print(iid, f"{_parse_price(it.get('price'))} zł | sprzedawca: {_seller_currency_from_html(t) or 'PLN?'} | parser: {_shipping_from_html(r.text)[0]}")
+            print("   obiekty shipping:", len(parts), parts)
+            print("   słowa kluczowe:", words)
+            time.sleep(2)
+        sys.exit(0)
     ls, comps = fetch_vinted()
     for k, v in comps.items():
         print(k, "mediana:", _median(v), "ofert:", len(v))
