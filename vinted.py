@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import time
@@ -118,7 +119,8 @@ EXCLUDE_WORDS = [
 PER_PAGE = 40
 MAX_PRICE = 80
 MIN_COMPARABLES = 3
-PAUSE_BETWEEN = 3.0
+PAUSE_BETWEEN = float(os.getenv("PAUSE_BETWEEN", "1.5") or "1.5")  # przerwa między zapytaniami (krótsza = szybsza reakcja, ale większe ryzyko blokady)
+RATE_LIMIT_SLEEP = float(os.getenv("RATE_LIMIT_SLEEP", "45") or "45")
 
 HEADERS = {
     "User-Agent": (
@@ -288,6 +290,10 @@ def _search(session: requests.Session, query: str, max_price: Any = MAX_PRICE, p
     if r.status_code in (401, 403):
         print(f"[WARN] Vinted zwrócił {r.status_code} dla '{query}' (token?)")
         return None
+    if r.status_code == 429:
+        print(f"[WARN] Vinted ogranicza zapytania (429): czekam {RATE_LIMIT_SLEEP:.0f} s. Zwiększ PAUSE_BETWEEN.")
+        time.sleep(RATE_LIMIT_SLEEP)
+        return []
     if r.status_code != 200:
         print(f"[WARN] Vinted zwrócił {r.status_code} dla '{query}': {r.text[:150]!r}")
         return []
@@ -395,6 +401,35 @@ def _shipping_from_html(html: str) -> tuple[float | None, list[str]]:
 
 
 _ship_note: dict[str, str] = {}
+_item_desc: dict[str, str] = {}
+
+
+def _description_from_html(t: str) -> str:
+    """Opis ogłoszenia z kodu strony (znormalizowanego). Zwraca najdłuższy znaleziony tekst opisu."""
+    best = ""
+    for m in re.finditer(r'[{,]"description"\s*:\s*"', t):
+        i = m.end()
+        j = i
+        while j < len(t) and j - i < 6000:
+            if t[j] == "\\":
+                j += 2
+                continue
+            if t[j] == '"':
+                break
+            j += 1
+        raw = t[i:j]
+        try:
+            text = json.loads('"' + raw + '"')
+        except ValueError:
+            text = raw.replace("\\n", "\n")
+        if len(text) > len(best) and len(text) >= 15 and "{" not in text[:3]:
+            best = text
+    return best.strip()
+
+
+def item_description(item_id: str) -> str:
+    """Opis ogłoszenia (pusty, jeśli nie udało się odczytać). Dostępny po fetch_shipping(item_id)."""
+    return _item_desc.get(str(item_id), "")
 
 
 def shipping_note(item_id: str) -> str:
@@ -424,6 +459,7 @@ def fetch_shipping(item_id: str, debug: bool = False) -> float | None:
                 return None
             value, note, snippets = _shipping_details(r.text)
             _ship_note[item_id] = note
+            _item_desc[item_id] = _description_from_html(_normalize_page(r.text))
             _seller_ccy[item_id] = _seller_currency_from_html(_normalize_page(r.text))
             if value is None or SHIPPING_DEBUG or debug:
                 print(f"[DEBUG] Wysyłka {item_id}: {value} | rozmiar strony {len(r.text)} B")
@@ -437,7 +473,8 @@ def fetch_shipping(item_id: str, debug: bool = False) -> float | None:
     return None
 
 
-def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
+def fetch_vinted(fast: bool = False) -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
+    """fast=True: tylko pierwsza strona wyników (najnowsze oferty), czyli szybki przegląd."""
     listings: list[dict[str, Any]] = []
     comparables: dict[str, list[float]] = {}
     by_title: dict[str, list[float]] = {}
@@ -459,7 +496,8 @@ def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
             query = cfg["q"]
             items: list[dict[str, Any]] | None = []
             try:
-                for page in range(1, int(cfg.get("pages", 1)) + 1):
+                pages = 1 if fast else int(cfg.get("pages", 1))
+                for page in range(1, pages + 1):
                     chunk = _search(session, query, cfg["max_price"], page)
                     if chunk is None:
                         session = _new_session()
@@ -467,7 +505,7 @@ def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
                     if not chunk:
                         break
                     items.extend(chunk)
-                    if page < int(cfg.get("pages", 1)):
+                    if page < pages:
                         time.sleep(PAUSE_BETWEEN)
             except requests.RequestException as exc:
                 print(f"[ERROR] Błąd sieci dla '{query}': {exc}")
@@ -539,6 +577,31 @@ def fetch_vinted() -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
 if __name__ == "__main__":
     import sys
 
+    if len(sys.argv) >= 3 and sys.argv[1] == "desc":
+        fetch_shipping(sys.argv[2])
+        d = item_description(sys.argv[2])
+        print("opis:", repr(d[:600]) if d else "(nie udało się odczytać)")
+        sys.exit(0)
+    if len(sys.argv) >= 2 and sys.argv[1] == "statuscan":
+        # python3 vinted.py statuscan [ile]: jak strona oznacza oferty sprzedane/usunięte (stare oferty z pamięci bota)
+        n = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 8
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_listings.json")
+        with open(path, encoding="utf-8") as f:
+            ids = sorted(x for x in json.load(f) if str(x).isdigit())
+        step = max(1, len(ids) // n)
+        sess = _new_session()
+        pat = re.compile(r'"([A-Za-z_]*(?:[Cc]losed|[Ss]old|[Hh]idden|[Rr]eserved|[Cc]losing|[Ss]tatus)[A-Za-z_]*)"\s*:\s*("[^"]{0,25}"|true|false|null|\d+)')
+        for iid in ids[::step][:n]:
+            r = sess.get(f"{BASE_URL}/items/{iid}", headers={"Accept": "text/html,application/xhtml+xml"}, timeout=25)
+            t = _normalize_page(r.text)
+            seen: dict[str, str] = {}
+            for m in pat.finditer(t):
+                seen.setdefault(m.group(1), m.group(2))
+            words = {w: len(re.findall(w, t, re.I)) for w in ("sprzedan", "zarezerwowan", "niedostępn")}
+            print(iid, "| kod:", r.status_code, "| rozmiar:", len(t), "| słowa:", words)
+            print("   pola:", dict(list(seen.items())[:8]))
+            time.sleep(2)
+        sys.exit(0)
     if len(sys.argv) >= 3 and sys.argv[1] == "ship":
         print("Wysyłka:", fetch_shipping(sys.argv[2], debug=True))
         sys.exit(0)
