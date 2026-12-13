@@ -427,6 +427,37 @@ def _description_from_html(t: str) -> str:
     return best.strip()
 
 
+def fetch_closed(item_id: str) -> str | None:
+    """Stan ogłoszenia ze strony: "closed" (zamknięte = sprzedane lub zdjęte), "open", "gone" (404) albo None (nie wiadomo)."""
+    global _ship_session
+    item_id = str(item_id)
+    for attempt in (1, 2):
+        try:
+            if _ship_session is None:
+                _ship_session = _new_session()
+            r = _ship_session.get(
+                f"{BASE_URL}/items/{item_id}",
+                headers={"Accept": "text/html,application/xhtml+xml"},
+                timeout=25,
+            )
+            if r.status_code in (401, 403) and attempt == 1:
+                _ship_session = None
+                continue
+            if r.status_code == 404:
+                return "gone"
+            if r.status_code != 200:
+                return None
+            t = _normalize_page(r.text)
+            m = re.search(r'"is_closed"\s*:\s*(true|false)', t) or re.search(r'"isClosed"\s*:\s*(true|false)', t)
+            if not m:
+                return None
+            return "closed" if m.group(1) == "true" else "open"
+        except requests.RequestException as exc:
+            print(f"[WARN] Błąd sprawdzania statusu {item_id}: {exc}")
+            _ship_session = None
+    return None
+
+
 def item_description(item_id: str) -> str:
     """Opis ogłoszenia (pusty, jeśli nie udało się odczytać). Dostępny po fetch_shipping(item_id)."""
     return _item_desc.get(str(item_id), "")
@@ -577,6 +608,27 @@ def fetch_vinted(fast: bool = False) -> tuple[list[dict[str, Any]], dict[str, li
 if __name__ == "__main__":
     import sys
 
+    if len(sys.argv) >= 3 and sys.argv[1] == "closed":
+        print("Stan:", fetch_closed(sys.argv[2]))
+        sys.exit(0)
+    if len(sys.argv) >= 3 and sys.argv[1] == "probe":
+        # szuka lekkiego adresu (mały JSON zamiast strony 1,5 MB), z którego da się odczytać stan oferty
+        sess = _new_session()
+        iid = sys.argv[2]
+        for url in (
+            f"https://www.vinted.pl/api/v2/items/{iid}",
+            f"https://api.vinted.pl/api/v2/items/{iid}",
+            f"https://api.vinted.pl/svc-catalogue/items/{iid}",
+            f"https://www.vinted.pl/api/v2/items/{iid}/details",
+        ):
+            try:
+                r = sess.get(url, timeout=20)
+                has = bool(re.search(r'is_closed|isClosed', r.text))
+                print(r.status_code, f"{len(r.text)} B", "| pole is_closed:", has, "|", url)
+            except requests.RequestException as exc:
+                print("błąd", exc, "|", url)
+            time.sleep(1.5)
+        sys.exit(0)
     if len(sys.argv) >= 3 and sys.argv[1] == "desc":
         fetch_shipping(sys.argv[2])
         d = item_description(sys.argv[2])
