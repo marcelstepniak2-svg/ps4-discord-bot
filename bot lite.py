@@ -716,6 +716,8 @@ def run_once() -> None:
     LAST_RUN.update({"time": time.strftime("%H:%M:%S"), "offers": len(main_offers), "seen": len(seen_main)})
 
     changed = {"main": False, "friend": False}
+    nocomp: dict[str, int] = {}
+    nocomp_examples: list[str] = []
     details_used = 0
     stats = {"nowe": 0, "bez porównań": 0, "za mała zniżka": 0, "za mały zysk": 0,
              "ponad limit": 0, "sprawdzono wysyłkę": 0, "wada w opisie": 0, "alerty": 0}
@@ -754,6 +756,14 @@ def run_once() -> None:
             if evaluation is None:
                 # za mało porównań: NIE oznaczamy jako widziane, ocenimy ponownie przy kolejnym przebiegu
                 stats["bez porównań"] += 1
+                key = str(listing.get("key", "")).strip()
+                nocomp[key] = nocomp.get(key, 0) + 1
+                if len(nocomp_examples) < 3:
+                    tk = str(listing.get("tkey", "")).strip()
+                    nocomp_examples.append(
+                        f"{key} | tytuł: {str(listing.get('title', ''))[:35]!r} | klucz: {tk!r} | "
+                        f"w historii: tytuł {len(_history_prices('title:' + tk)) if tk else 0}, wyszukiwanie {len(_history_prices(key))}"
+                    )
                 continue
 
         if evaluation["is_deal"]:
@@ -803,6 +813,11 @@ def run_once() -> None:
 
     if stats["nowe"]:
         print("[INFO] Ocena nowych ofert: " + " | ".join(f"{k}: {v}" for k, v in stats.items()), flush=True)
+    if nocomp:
+        top = sorted(nocomp.items(), key=lambda kv: kv[1], reverse=True)[:5]
+        print("[INFO] Bez porównań wg wyszukiwania: " + ", ".join(f"{k}: {n}" for k, n in top), flush=True)
+        for ex in nocomp_examples:
+            print("[INFO]   przykład: " + ex, flush=True)
     n_sold = sum(len(v) for k, v in sold_idx.items() if k.startswith("title:")) if sold_idx else 0
     LAST_RUN["sold_samples"] = n_sold
     LAST_RUN["tracked"] = len(_tracked or {})
