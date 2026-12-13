@@ -8,7 +8,7 @@ from typing import Any
 
 import requests
 
-from vinted import fetch_shipping, fetch_vinted, item_description, seller_currency, shipping_note
+from vinted import fetch_closed, fetch_shipping, fetch_vinted, item_description, seller_currency, shipping_note
 
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
@@ -52,10 +52,21 @@ HISTORY_SAVE_EVERY = int(os.getenv("HISTORY_SAVE_EVERY", "600") or "600")  # rza
 # Opis ogłoszenia: poważne wady (uszkodzone, nie działa, na części...) = pomijamy ofertę. 0 = tylko ostrzegaj.
 DESC_BLOCK = os.getenv("DESC_BLOCK", "1") not in ("0", "")
 
+# Ceny SPRZEDAŻY: bot śledzi nowe oferty i po SOLD_CHECK_AGE_H godzinach sprawdza, czy zniknęły (is_closed).
+# Cena oferty, która zniknęła tak szybko, to cena, po której rzeczy naprawdę schodzą.
+SOLD_CHECK_AGE_H = float(os.getenv("SOLD_CHECK_AGE_H", "24") or "24")
+SOLD_MAX_AGE_H = float(os.getenv("SOLD_MAX_AGE_H", "96") or "96")   # starsze oferty pomijamy (nie wiadomo, kiedy zniknęły)
+SOLD_CHECK_EVERY = int(os.getenv("SOLD_CHECK_EVERY", "3") or "3")   # co ile przeglądów sprawdzić ofertę (strona ma 1,5 MB)
+SOLD_CHECKS_PER_RUN = int(os.getenv("SOLD_CHECKS_PER_RUN", "1") or "1")
+SOLD_MIN_SAMPLES = int(os.getenv("SOLD_MIN_SAMPLES", "5") or "5")   # tyle sprzedanych ofert potrzeba, by ufać cenie sprzedaży
+FRIEND_SOLD_MIN = int(os.getenv("FRIEND_SOLD_MIN", "3") or "3")
+SOLD_KEEP_DAYS = int(os.getenv("SOLD_KEEP_DAYS", "21") or "21")
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SEEN_LISTINGS_FILE = os.path.join(BASE_DIR, "seen_listings.json")
 SEEN_FRIEND_FILE = os.path.join(BASE_DIR, "seen_friend.json")
 HISTORY_FILE = os.path.join(BASE_DIR, "history.json")
+TRACK_FILE = os.path.join(BASE_DIR, "tracked.json")
 
 
 def _median(values: list[float]) -> float:
@@ -146,6 +157,129 @@ def update_history(listings: list[dict[str, Any]]) -> None:
             _history_dirty = False
         except OSError as exc:
             print(f"[WARN] Nie udało się zapisać historii: {exc}")
+
+
+_tracked: dict[str, dict[str, Any]] | None = None
+_tracked_dirty = False
+_tracked_saved_at = 0.0
+
+
+def _load_tracked() -> dict[str, dict[str, Any]]:
+    try:
+        with open(TRACK_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def track_new(listings: list[dict[str, Any]]) -> None:
+    """Zapisuje każdą nową ofertę (kiedy ją zobaczyliśmy i za ile), żeby później sprawdzić, czy się sprzedała."""
+    global _tracked, _tracked_dirty
+    if _tracked is None:
+        _tracked = _load_tracked()
+    now = time.time()
+    for l in listings:
+        pid = str(l.get("id", "")).strip()
+        if not pid or pid in _tracked:
+            continue
+        try:
+            price = float(l["price"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        tkey = str(l.get("tkey", "")).strip()
+        key = str(l.get("key", "")).strip()
+        groups = [f"title:{tkey}" if tkey else None, key if key and key not in GENERIC_KEYS else None]
+        if not any(groups):
+            continue
+        _tracked[pid] = {"t": now, "p": price, "g": groups, "c": None, "n": 0}
+        _tracked_dirty = True
+    cutoff = now - SOLD_KEEP_DAYS * 86400
+    for pid in [i for i, e in _tracked.items() if e["t"] < cutoff]:
+        del _tracked[pid]
+        _tracked_dirty = True
+
+
+def _save_tracked(now: float) -> None:
+    global _tracked_dirty, _tracked_saved_at
+    if _tracked is not None and _tracked_dirty and now - _tracked_saved_at >= HISTORY_SAVE_EVERY:
+        try:
+            with open(TRACK_FILE, "w", encoding="utf-8") as f:
+                json.dump(_tracked, f, ensure_ascii=False)
+            _tracked_saved_at = now
+            _tracked_dirty = False
+        except OSError as exc:
+            print(f"[WARN] Nie udało się zapisać śledzonych ofert: {exc}")
+
+
+def _closed_counts() -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for e in (_tracked or {}).values():
+        if e.get("c") == "closed":
+            for g in e["g"]:
+                if g:
+                    counts[g] = counts.get(g, 0) + 1
+    return counts
+
+
+def check_sold_batch() -> int:
+    """Sprawdza kilka ofert, które mają już SOLD_CHECK_AGE_H godzin: czy są zamknięte (sprzedane)."""
+    global _tracked_dirty
+    if not _tracked:
+        return 0
+    now = time.time()
+    counts = _closed_counts()
+    candidates = []
+    for pid, e in _tracked.items():
+        if e.get("c") is not None:
+            continue
+        age_h = (now - e["t"]) / 3600
+        if age_h > SOLD_MAX_AGE_H:
+            e["c"] = "late"  # za stara, nie wiemy, kiedy zniknęła
+            _tracked_dirty = True
+        elif age_h >= SOLD_CHECK_AGE_H:
+            need = min((counts.get(g, 0) for g in e["g"] if g), default=0)
+            candidates.append((need, e["t"], pid))
+    candidates.sort()  # najpierw grupy, w których mamy najmniej sprzedanych próbek, potem najstarsze
+    done = 0
+    for _need, _t, pid in candidates[:SOLD_CHECKS_PER_RUN]:
+        e = _tracked[pid]
+        state = fetch_closed(pid)
+        if state is None:
+            e["n"] = e.get("n", 0) + 1
+            if e["n"] >= 3:
+                e["c"] = "unknown"
+        else:
+            e["c"] = state
+            e["h"] = round((now - e["t"]) / 3600, 1)
+        _tracked_dirty = True
+        done += 1
+        time.sleep(DETAIL_PAUSE)
+    _save_tracked(now)
+    return done
+
+
+def sold_index() -> dict[str, list[float]]:
+    """Grupa -> ceny ofert, które zniknęły (sprzedane) w ciągu SOLD_MAX_AGE_H godzin od wystawienia."""
+    idx: dict[str, list[float]] = {}
+    for e in (_tracked or {}).values():
+        if e.get("c") == "closed" and float(e.get("h", 999)) <= SOLD_MAX_AGE_H:
+            for g in e["g"]:
+                if g:
+                    idx.setdefault(g, []).append(float(e["p"]))
+    return idx
+
+
+def pick_sold(listing: dict[str, Any], index: dict[str, list[float]], min_needed: int) -> list[float]:
+    tkey = str(listing.get("tkey", "")).strip()
+    key = str(listing.get("key", "")).strip()
+    if tkey and len(index.get(f"title:{tkey}", [])) >= min_needed:
+        return index[f"title:{tkey}"]
+    if key and key not in GENERIC_KEYS and len(index.get(key, [])) >= min_needed:
+        return index[key]
+    return []
 
 
 def _history_prices(group: str) -> list[float]:
@@ -255,10 +389,13 @@ def evaluate_listing(
     comparables: list[float],
     shipping: float | None = None,
     shipping_exact: bool = False,
+    sold: list[float] | None = None,
 ) -> dict[str, Any] | None:
-    """Zysk = cena rynkowa (dolny percentyl cen ofert) minus to, co płacisz: cena + ochrona + wysyłka."""
+    """Zysk = cena rynkowa minus to, co płacisz (cena + ochrona + wysyłka). Cena rynkowa to mediana cen ofert,
+    które faktycznie zniknęły (sprzedane); gdy takich próbek brak: dolny percentyl cen ofert."""
     is_friend = listing.get("target") == "friend"
-    if len(comparables) < (FRIEND_MIN_COMPS if is_friend else MIN_COMPS):
+    use_sold = bool(sold) and len(sold) >= (FRIEND_SOLD_MIN if is_friend else SOLD_MIN_SAMPLES)
+    if not use_sold and len(comparables) < (FRIEND_MIN_COMPS if is_friend else MIN_COMPS):
         return None
     try:
         offer_price = float(listing["price"])
@@ -267,7 +404,10 @@ def evaluate_listing(
     if offer_price <= 0:
         return None
 
-    market = float(_market_price(comparables, FRIEND_PERCENTILE if is_friend else MARKET_PERCENTILE))
+    if use_sold:
+        market = float(_median(sold))
+    else:
+        market = float(_market_price(comparables, FRIEND_PERCENTILE if is_friend else MARKET_PERCENTILE))
     if market <= 0:
         return None
 
@@ -290,7 +430,9 @@ def evaluate_listing(
         "total_cost": total_cost,
         "currency": str(listing.get("currency", "PLN")),
         "median_price": market,  # nazwa pola zostaje, ale to cena rynkowa
-        "real_median": float(_median(comparables)),
+        "real_median": float(_median(comparables)) if comparables else 0.0,
+        "market_source": "sprzedane" if use_sold else "oferty",
+        "n_sold": len(sold) if use_sold else 0,
         "n_comps": len(comparables),
         "cheapest": sorted(comparables)[:4],
         "profit": profit,
@@ -350,10 +492,19 @@ def format_alert_message(eval_data: dict[str, Any]) -> str:
             f"• Cena oferty: **{eval_data['offer_price']:.2f} {cur}** (z ochroną: {eval_data['protected']:.2f} {cur})",
             f"• Wysyłka ({ship_note}): **{eval_data['shipping']:.2f} {cur}**",
             f"• Razem płacisz: **{eval_data['total_cost']:.2f} {cur}**",
-            f"• Cena rynkowa (dolny percentyl cen ofert): **{eval_data['median_price']:.2f} {cur}**",
-            f"• Porównano z {eval_data['n_comps']} ofertami, najtańsze: "
-            + ", ".join(f"{x:.0f}" for x in eval_data["cheapest"])
-            + f" | mediana ofert: {eval_data['real_median']:.0f}",
+            (
+                f"• Cena sprzedaży (mediana {eval_data['n_sold']} ofert, które zniknęły po wystawieniu): "
+                f"**{eval_data['median_price']:.2f} {cur}**"
+                if eval_data.get("market_source") == "sprzedane"
+                else f"• Cena rynkowa (dolny percentyl cen ofert; brak danych o sprzedaży): **{eval_data['median_price']:.2f} {cur}**"
+            ),
+            (
+                f"• Teraz wystawione ({eval_data['n_comps']}), najtańsze: "
+                + ", ".join(f"{x:.0f}" for x in eval_data["cheapest"])
+                + f" | mediana ofert: {eval_data['real_median']:.0f}"
+                if eval_data["n_comps"]
+                else "• Teraz wystawione: brak porównań w pamięci"
+            ),
             f"• Szacowany zysk po odsprzedaży za cenę rynkową: **{eval_data['profit']:.2f} {cur}** "
             f"(-{eval_data['discount_ratio'] * 100:.0f}% względem ceny rynkowej)",
         ]
@@ -539,7 +690,8 @@ def poll_commands() -> None:
             send_alert(
                 f"Bot działa | Interwał: {LOOP_INTERVAL_SECONDS}s | "
                 f"Ostatni przebieg: {LAST_RUN.get('time', 'jeszcze nie było')} | "
-                f"Ofert: {LAST_RUN.get('offers', 0)} | Zapamiętane: {LAST_RUN.get('seen', 0)}",
+                f"Ofert: {LAST_RUN.get('offers', 0)} | Zapamiętane: {LAST_RUN.get('seen', 0)} | "
+                f"Śledzone: {LAST_RUN.get('tracked', 0)} | Próbki sprzedaży: {LAST_RUN.get('sold_samples', 0)}",
                 channel_id=ALERT_CHANNEL_ID,
             )
 
@@ -555,6 +707,10 @@ def run_once() -> None:
     _sweep_no += 1
     listings, comparables_by_key = fetch_vinted(fast=fast)
     update_history(listings)
+    track_new(listings)
+    if _sweep_no % max(1, SOLD_CHECK_EVERY) == 0:
+        check_sold_batch()
+    sold_idx = sold_index()
 
     main_offers = [l for l in listings if l.get("target") != "friend"]
     LAST_RUN.update({"time": time.strftime("%H:%M:%S"), "offers": len(main_offers), "seen": len(seen_main)})
@@ -584,6 +740,7 @@ def run_once() -> None:
             changed[side] = True
 
         comps = pick_comps(listing, comparables_by_key, FRIEND_MIN_COMPS if is_friend else MIN_COMPS)
+        sold = pick_sold(listing, sold_idx, FRIEND_SOLD_MIN if is_friend else SOLD_MIN_SAMPLES)
 
         target_channel = FRIEND_CHANNEL_ID if is_friend else ALERT_CHANNEL_ID
         stats["nowe"] += 1
@@ -593,7 +750,7 @@ def run_once() -> None:
         if cap_mode:
             evaluation = evaluate_cap(listing)
         else:
-            evaluation = evaluate_listing(listing, comps)
+            evaluation = evaluate_listing(listing, comps, sold=sold)
             if evaluation is None:
                 # za mało porównań: NIE oznaczamy jako widziane, ocenimy ponownie przy kolejnym przebiegu
                 stats["bez porównań"] += 1
@@ -614,7 +771,7 @@ def run_once() -> None:
             if cap_mode:
                 evaluation = evaluate_cap(listing, ship_value, shipping_exact=is_exact)
             else:
-                evaluation = evaluate_listing(listing, comps, ship_value, shipping_exact=is_exact)
+                evaluation = evaluate_listing(listing, comps, ship_value, shipping_exact=is_exact, sold=sold)
             evaluation["seller_ccy"] = seller_currency(listing_id)
             evaluation["ship_note"] = shipping_note(listing_id)
             analysis = analyze_description(item_description(listing_id))
@@ -646,6 +803,9 @@ def run_once() -> None:
 
     if stats["nowe"]:
         print("[INFO] Ocena nowych ofert: " + " | ".join(f"{k}: {v}" for k, v in stats.items()), flush=True)
+    n_sold = sum(len(v) for k, v in sold_idx.items() if k.startswith("title:")) if sold_idx else 0
+    LAST_RUN["sold_samples"] = n_sold
+    LAST_RUN["tracked"] = len(_tracked or {})
 
     if changed["main"]:
         save_seen_listings(seen_main, SEEN_LISTINGS_FILE)
