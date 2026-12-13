@@ -1,13 +1,14 @@
 import json
 import os
 import random
+import re
 import threading
 import time
 from typing import Any
 
 import requests
 
-from vinted import fetch_shipping, fetch_vinted, seller_currency, shipping_note
+from vinted import fetch_shipping, fetch_vinted, item_description, seller_currency, shipping_note
 
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
@@ -18,7 +19,7 @@ USE_BOT = bool(DISCORD_TOKEN and ALERT_CHANNEL_ID)
 DISCORD_API = "https://discord.com/api/v10"
 COMMAND_POLL_SECONDS = 10
 GATEWAY_URL = os.getenv("GATEWAY_URL", "wss://gateway.discord.gg/?v=10&encoding=json")
-LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "300") or "300")
+LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "60") or "60")
 MIN_DISCOUNT_RATIO = float(os.getenv("MIN_DISCOUNT_RATIO", "0.30") or "0.30")
 MIN_PROFIT = float(os.getenv("MIN_PROFIT", "15") or "15")
 SHIPPING_MIN = float(os.getenv("SHIPPING_MIN", "5") or "5")
@@ -42,9 +43,19 @@ GENERIC_KEYS = {
     "friend_xbox_one_series_gry", "friend_xbox_gry_2", "friend_xbox_gry_series_x",
 }
 
+# Szybka reakcja: przeglądy tylko najnowszych ofert (1 strona), co FULL_SWEEP_EVERY-ty przegląd pełny (2 strony).
+FULL_SWEEP_EVERY = int(os.getenv("FULL_SWEEP_EVERY", "10") or "10")
+# Historia cen: bot pamięta oferty z ostatnich dni, więc cena rynkowa opiera się na setkach ofert, nie na jednym przeglądzie.
+HISTORY_DAYS = int(os.getenv("HISTORY_DAYS", "14") or "14")
+HISTORY_MAX_PER_GROUP = int(os.getenv("HISTORY_MAX", "300") or "300")
+HISTORY_SAVE_EVERY = int(os.getenv("HISTORY_SAVE_EVERY", "600") or "600")  # rzadki zapis, żeby nie męczyć pamięci flash
+# Opis ogłoszenia: poważne wady (uszkodzone, nie działa, na części...) = pomijamy ofertę. 0 = tylko ostrzegaj.
+DESC_BLOCK = os.getenv("DESC_BLOCK", "1") not in ("0", "")
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SEEN_LISTINGS_FILE = os.path.join(BASE_DIR, "seen_listings.json")
 SEEN_FRIEND_FILE = os.path.join(BASE_DIR, "seen_friend.json")
+HISTORY_FILE = os.path.join(BASE_DIR, "history.json")
 
 
 def _median(values: list[float]) -> float:
@@ -66,6 +77,156 @@ def _percentile(values: list[float], q: float) -> float:
 
 def _market_price(values: list[float], q: float | None = None) -> float:
     return _percentile(values, MARKET_PERCENTILE if q is None else q)
+
+
+_history: dict[str, dict[str, list[float]]] | None = None
+_history_dirty = False
+_history_saved_at = 0.0
+
+
+def _load_history() -> dict[str, dict[str, list[float]]]:
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def _history_groups(listing: dict[str, Any]) -> list[str]:
+    groups = []
+    tkey = str(listing.get("tkey", "")).strip()
+    if tkey:
+        groups.append(f"title:{tkey}")
+    key = str(listing.get("key", "")).strip()
+    if key:
+        groups.append(key)
+    return groups
+
+
+def update_history(listings: list[dict[str, Any]]) -> None:
+    """Dopisuje obejrzane oferty do historii (id -> [kiedy pierwszy raz widziana, cena]) i czyści stare."""
+    global _history, _history_dirty, _history_saved_at
+    if _history is None:
+        _history = _load_history()
+    now = time.time()
+    for l in listings:
+        pid = str(l.get("id", "")).strip()
+        try:
+            price = float(l["price"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not pid:
+            continue
+        for g in _history_groups(l):
+            ent = _history.setdefault(g, {})
+            old = ent.get(pid)
+            if old is None or old[1] != price:
+                ent[pid] = [old[0] if old else now, price]
+                _history_dirty = True
+    cutoff = now - HISTORY_DAYS * 86400
+    for g in list(_history):
+        ent = _history[g]
+        for pid in [i for i, (ts, _p) in ent.items() if ts < cutoff]:
+            del ent[pid]
+            _history_dirty = True
+        if len(ent) > HISTORY_MAX_PER_GROUP:
+            newest = sorted(ent.items(), key=lambda kv: kv[1][0], reverse=True)[:HISTORY_MAX_PER_GROUP]
+            _history[g] = dict(newest)
+            _history_dirty = True
+        if not _history[g]:
+            del _history[g]
+    if _history_dirty and now - _history_saved_at >= HISTORY_SAVE_EVERY:
+        try:
+            with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+                json.dump(_history, f, ensure_ascii=False)
+            _history_saved_at = now
+            _history_dirty = False
+        except OSError as exc:
+            print(f"[WARN] Nie udało się zapisać historii: {exc}")
+
+
+def _history_prices(group: str) -> list[float]:
+    return [float(p) for _ts, p in (_history or {}).get(group, {}).values()]
+
+
+def pick_comps(listing: dict[str, Any], comparables_by_key: dict[str, list[float]], min_needed: int) -> list[float]:
+    """Porównania: najpierw historia ofert o tym samym tytule, potem historia całego wyszukiwania,
+    na końcu bieżący przegląd. Ogólne wyszukiwania (różne gry naraz) nie mają wspólnej ceny."""
+    tkey = str(listing.get("tkey", "")).strip()
+    key = str(listing.get("key", "")).strip()
+    if tkey:
+        p = _history_prices(f"title:{tkey}")
+        if len(p) >= min_needed:
+            return p
+    if key and key not in GENERIC_KEYS:
+        p = _history_prices(key)
+        if len(p) >= min_needed:
+            return p
+    if tkey and f"title:{tkey}" in comparables_by_key:
+        return comparables_by_key[f"title:{tkey}"]
+    if key and key not in GENERIC_KEYS:
+        return comparables_by_key.get(key, [])
+    return []
+
+
+# --- analiza opisu ogłoszenia (słowa kluczowe, bez AI: to wskazówki, nie pewniki) ---
+_DPL = str.maketrans("ąćęłńóśźż", "acelnoszz")
+_NEGATION_TAIL = re.compile(r"(?:bez|brak|nie ma|zero|zadnych|zadnego|zadnej)\s+(?:\w+\s+)?$")
+DESC_SEVERE = [
+    "uszkodz", "nie dziala", "niedziala", "zepsut", "na czesci", "blokada", "kod wykorzystany", "kod uzyty",
+    "kod zuzyty", "nie czyta", "nie wlacza", "nie laduje", "pekniet", "atrapa", "samo pudelko",
+    "tylko pudelko", "tylko okladk", "sama okladk", "puste pudelko", "bez plyty", "brak plyty",
+]
+DESC_WARN = [
+    "rysy", "rysa", "porysowan", "zarysow", "wytart", "zolkn", "luz", "dryf", "brak okladki", "bez okladki",
+    "bez pudelka", "brak pudelka", "bez instrukcji", "brak instrukcji", "kod cyfrowy", "wersja cyfrowa", "pekni",
+]
+DESC_GOOD = [
+    "pilnie", "pilna sprzedaz", "szybka sprzedaz", "likwidacja", "wyprzedaz", "negocjac", "zafoliowan",
+    "stan idealny", "jak nowa", "jak nowy", "kompletn", "gwarancja", "bez rys",
+]
+DESC_SWAP = ["wymian", "zamian", "zamien"]
+DESC_CLEAN = ["do wyczyszczenia", "do czyszczenia", "wymaga czyszczenia", "brudn", "zabrudz", "kurz", "do umycia"]
+
+
+def _mentioned(text: str, stem: str) -> bool:
+    for m in re.finditer(re.escape(stem), text):
+        if not _NEGATION_TAIL.search(text[max(0, m.start() - 30): m.start()]):
+            return True
+    return False
+
+
+def analyze_description(desc: str) -> dict[str, Any]:
+    t = re.sub(r"\s+", " ", (desc or "").lower().translate(_DPL))
+    return {
+        "severe": [s for s in DESC_SEVERE if _mentioned(t, s)],
+        "warn": [s for s in DESC_WARN if _mentioned(t, s)],
+        "good": [s for s in DESC_GOOD if _mentioned(t, s)],
+        "swap": any(_mentioned(t, s) for s in DESC_SWAP),
+        "clean": any(_mentioned(t, s) for s in DESC_CLEAN),
+        "excerpt": re.sub(r"\s+", " ", (desc or "")).strip()[:200],
+    }
+
+
+def describe_analysis(a: dict[str, Any]) -> list[str]:
+    lines = []
+    parts = []
+    if a["good"]:
+        parts.append("plusy: " + ", ".join(a["good"]))
+    if a["warn"]:
+        parts.append("uwagi: " + ", ".join(a["warn"]))
+    if a["swap"]:
+        parts.append("wspomina wymianę")
+    if a["clean"]:
+        parts.append("do wyczyszczenia (możliwa odsprzedaż drożej po czyszczeniu)")
+    if parts:
+        lines.append("• Opis (analiza słów): " + " | ".join(parts))
+    if a["excerpt"]:
+        lines.append(f"• Fragment opisu: „{a['excerpt']}\u201d")
+    return lines
 
 
 def load_seen_listings(filepath: str = SEEN_LISTINGS_FILE) -> set[str]:
@@ -200,6 +361,8 @@ def format_alert_message(eval_data: dict[str, Any]) -> str:
         lines.append(f"• UWAGA: {eval_data['ship_note']}")
     if abroad:
         lines.append(abroad)
+    if eval_data.get("desc"):
+        lines.extend(describe_analysis(eval_data["desc"]))
     if eval_data["url"]:
         lines.append(f"• Link: {eval_data['url']}")
     return "\n".join(lines)
@@ -247,6 +410,7 @@ _FATAL_CLOSE_CODES = {4004, 4010, 4011, 4012, 4013, 4014}
 
 
 def _gateway_thread() -> None:
+    """Utrzymuje status "online" bota. Loguje powód każdego zerwania połączenia z Discordem."""
     import asyncio
     try:
         import aiohttp
@@ -254,30 +418,43 @@ def _gateway_thread() -> None:
         print("[WARN] Brak aiohttp: bot będzie wysyłał alerty, ale zostanie szary (offline).")
         return
 
+    def stamp() -> str:
+        return time.strftime("%H:%M:%S")
+
     async def run() -> None:
         backoff = 5
         while True:
             hb_task = None
             fatal = False
+            why = ""
+            started = time.time()
+            close_code = None
             try:
                 async with aiohttp.ClientSession() as session:
                     async with session.ws_connect(GATEWAY_URL) as ws:
-                        state = {"seq": None}
+                        state = {"seq": None, "ack": time.time()}
 
                         async def heartbeat(interval_ms: float) -> None:
-                            await asyncio.sleep(interval_ms / 1000 * random.random())
+                            interval = interval_ms / 1000
+                            await asyncio.sleep(interval * random.random())
                             while True:
+                                if time.time() - state["ack"] > interval * 2.5:
+                                    print(f"[WARN] {stamp()} Discord nie odpowiada na heartbeat: łączę ponownie.", flush=True)
+                                    await ws.close(code=4000)
+                                    return
                                 await ws.send_json({"op": 1, "d": state["seq"]})
-                                await asyncio.sleep(interval_ms / 1000)
+                                await asyncio.sleep(interval)
 
                         async for msg in ws:
                             if msg.type != aiohttp.WSMsgType.TEXT:
+                                why = f"ramka zamykająca: {getattr(msg, 'data', '')} {getattr(msg, 'extra', '')}".strip()
                                 break
                             data = json.loads(msg.data)
                             if data.get("s") is not None:
                                 state["seq"] = data["s"]
                             op = data.get("op")
                             if op == 10:
+                                state["ack"] = time.time()
                                 hb_task = asyncio.create_task(heartbeat(data["d"]["heartbeat_interval"]))
                                 await ws.send_json({
                                     "op": 2,
@@ -292,25 +469,38 @@ def _gateway_thread() -> None:
                                         },
                                     },
                                 })
+                            elif op == 11:
+                                state["ack"] = time.time()
                             elif op == 1:
                                 await ws.send_json({"op": 1, "d": state["seq"]})
-                            elif op in (7, 9):
+                            elif op == 7:
+                                why = "Discord poprosił o ponowne połączenie (op 7)"
+                                break
+                            elif op == 9:
+                                why = "Discord unieważnił sesję (op 9)"
                                 break
                             elif op == 0 and data.get("t") == "READY":
-                                backoff = 5
-                                print("[INFO] Bot jest online na Discordzie.", flush=True)
-                        if ws.close_code in _FATAL_CLOSE_CODES:
-                            print(f"[ERROR] Discord odrzucił logowanie bota (kod {ws.close_code}). Sprawdź DISCORD_TOKEN.")
+                                print(f"[INFO] {stamp()} Bot jest online na Discordzie.", flush=True)
+                        close_code = ws.close_code
+                        if close_code in _FATAL_CLOSE_CODES:
+                            print(f"[ERROR] Discord odrzucił logowanie bota (kod {close_code}). Sprawdź DISCORD_TOKEN.")
                             fatal = True
             except Exception as exc:
-                print(f"[WARN] Połączenie statusu przerwane: {exc}", flush=True)
+                why = f"wyjątek: {exc!r}"
             finally:
                 if hb_task:
                     hb_task.cancel()
+            lasted = int(time.time() - started)
+            print(
+                f"[WARN] {stamp()} Połączenie z Discordem zakończone po {lasted} s: "
+                f"{why or 'brak powodu'} (kod {close_code}).",
+                flush=True,
+            )
             if fatal:
                 return
+            # krótkie połączenia = problem: czekamy coraz dłużej (chroni też limit logowań Discorda)
+            backoff = 5 if lasted >= 120 else min(max(backoff * 2, 10), 300)
             await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 300)
 
     asyncio.run(run())
 
@@ -354,10 +544,17 @@ def poll_commands() -> None:
             )
 
 
+_sweep_no = 0
+
+
 def run_once() -> None:
+    global _sweep_no
     seen_main = load_seen_listings(SEEN_LISTINGS_FILE)
     seen_friend = load_seen_listings(SEEN_FRIEND_FILE)
-    listings, comparables_by_key = fetch_vinted()
+    fast = _sweep_no % max(1, FULL_SWEEP_EVERY) != 0  # pierwszy przegląd i co N-ty: pełny
+    _sweep_no += 1
+    listings, comparables_by_key = fetch_vinted(fast=fast)
+    update_history(listings)
 
     main_offers = [l for l in listings if l.get("target") != "friend"]
     LAST_RUN.update({"time": time.strftime("%H:%M:%S"), "offers": len(main_offers), "seen": len(seen_main)})
@@ -365,7 +562,7 @@ def run_once() -> None:
     changed = {"main": False, "friend": False}
     details_used = 0
     stats = {"nowe": 0, "bez porównań": 0, "za mała zniżka": 0, "za mały zysk": 0,
-             "ponad limit": 0, "sprawdzono wysyłkę": 0, "alerty": 0}
+             "ponad limit": 0, "sprawdzono wysyłkę": 0, "wada w opisie": 0, "alerty": 0}
 
     for listing in listings:
         listing_id = str(listing.get("id", "")).strip()
@@ -386,14 +583,7 @@ def run_once() -> None:
             seen_set.update({listing_id, sig} - {""})
             changed[side] = True
 
-        key = str(listing.get("key", "")).strip()
-        tkey = str(listing.get("tkey", "")).strip()
-        if tkey and f"title:{tkey}" in comparables_by_key:
-            comps = comparables_by_key[f"title:{tkey}"]
-        elif key in GENERIC_KEYS:
-            comps = []
-        else:
-            comps = comparables_by_key.get(key, [])
+        comps = pick_comps(listing, comparables_by_key, FRIEND_MIN_COMPS if is_friend else MIN_COMPS)
 
         target_channel = FRIEND_CHANNEL_ID if is_friend else ALERT_CHANNEL_ID
         stats["nowe"] += 1
@@ -427,6 +617,13 @@ def run_once() -> None:
                 evaluation = evaluate_listing(listing, comps, ship_value, shipping_exact=is_exact)
             evaluation["seller_ccy"] = seller_currency(listing_id)
             evaluation["ship_note"] = shipping_note(listing_id)
+            analysis = analyze_description(item_description(listing_id))
+            evaluation["desc"] = analysis
+            if analysis["severe"] and DESC_BLOCK:
+                stats["wada w opisie"] += 1
+                print(f"[INFO] {listing_id}: opis wspomina wady ({', '.join(analysis['severe'])}): pomijam.")
+                mark_seen()
+                continue
 
             if evaluation["is_deal"]:
                 if send_alert(format_alert_message(evaluation), channel_id=target_channel):
@@ -466,11 +663,12 @@ def main() -> None:
     next_run = 0.0
     while True:
         if time.time() >= next_run:
+            started = time.time()
             try:
                 run_once()
             except Exception as exc:
                 print(f"[ERROR] Nieoczekiwany błąd: {exc}", flush=True)
-            next_run = time.time() + LOOP_INTERVAL_SECONDS
+            next_run = max(started + LOOP_INTERVAL_SECONDS, time.time())
         if USE_BOT:
             try:
                 poll_commands()
