@@ -144,8 +144,26 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
+_TITLE_NOISE = {
+    "gra", "gry", "na", "do", "dla", "w", "z", "i", "oraz", "pl", "pol", "polska", "polski", "polskie", "wersja",
+    "edycja", "edition", "premium", "standard", "pal", "ntsc", "komplet", "kompletna", "stan", "bdb", "idealny",
+    "bardzo", "dobry", "nowa", "nowy", "uzywana", "sprzedam", "okazja", "tanio", "pudelko", "plyta", "dysk",
+    "konsola", "microsoft", "sony", "playstation", "ps4", "ps5", "ps", "xbox", "one", "series", "x", "s",
+    "360", "the", "of", "a", "and", "pro", "cobra", "gt",
+}
+_PLATFORM_PATTERNS = [
+    re.compile(r"\bps\s*[345]\b"), re.compile(r"\bplaystation\s*[345]?\b"),
+    re.compile(r"\bxbox\s*(?:one|360|series\s*[xs]?|x\s*s)?\b"), re.compile(r"\bpl\b"),
+]
+
+
 def _title_key(title: str) -> str:
-    toks = [w for w in re.findall(r"[a-z0-9]+", _norm(title)) if w not in _STOP and len(w) > 1]
+    """Klucz gry z tytułu: bez platformy, języka i ozdobników ("Gra Forza Horizon 5 PL Xbox" = "forza horizon 5"),
+    żeby ogłoszenia tej samej gry trafiały do jednej grupy cen."""
+    t = _norm(title)
+    for pat in _PLATFORM_PATTERNS:
+        t = pat.sub(" ", t)
+    toks = [w for w in re.findall(r"[a-z0-9]+", t) if w not in _TITLE_NOISE and (len(w) > 1 or w.isdigit())]
     return " ".join(toks[:4])
 
 
