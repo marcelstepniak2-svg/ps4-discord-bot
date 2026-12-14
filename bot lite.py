@@ -8,7 +8,9 @@ from typing import Any
 
 import requests
 
-from vinted import fetch_closed, fetch_shipping, fetch_vinted, item_description, seller_currency, shipping_note
+from vinted import (
+    fetch_closed, fetch_shipping, fetch_vinted, item_description, lookup_prices, seller_currency, shipping_note,
+)
 
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
@@ -17,7 +19,7 @@ FRIEND_CHANNEL_ID = (os.getenv("FRIEND_CHANNEL_ID", "") or "1579849660699508833"
 
 USE_BOT = bool(DISCORD_TOKEN and ALERT_CHANNEL_ID)
 DISCORD_API = "https://discord.com/api/v10"
-COMMAND_POLL_SECONDS = 10
+COMMAND_POLL_SECONDS = float(os.getenv("COMMAND_POLL_SECONDS", "3") or "3")
 GATEWAY_URL = os.getenv("GATEWAY_URL", "wss://gateway.discord.gg/?v=10&encoding=json")
 LOOP_INTERVAL_SECONDS = int(os.getenv("LOOP_INTERVAL_SECONDS", "60") or "60")
 MIN_DISCOUNT_RATIO = float(os.getenv("MIN_DISCOUNT_RATIO", "0.30") or "0.30")
@@ -61,6 +63,11 @@ SOLD_CHECKS_PER_RUN = int(os.getenv("SOLD_CHECKS_PER_RUN", "1") or "1")
 SOLD_MIN_SAMPLES = int(os.getenv("SOLD_MIN_SAMPLES", "5") or "5")   # tyle sprzedanych ofert potrzeba, by ufać cenie sprzedaży
 FRIEND_SOLD_MIN = int(os.getenv("FRIEND_SOLD_MIN", "3") or "3")
 SOLD_KEEP_DAYS = int(os.getenv("SOLD_KEEP_DAYS", "21") or "21")
+
+# Wycena na żądanie: gdy nowa oferta nie ma porównań (rzadka gra), bot sam wyszukuje tę grę na Vinted
+# i bierze ceny jej ofert. Ograniczenia chronią przed blokadą: max zapytań na przegląd i pamięć na kilka godzin.
+MAX_LOOKUPS_PER_RUN = int(os.getenv("MAX_LOOKUPS_PER_RUN", "6") or "6")
+LOOKUP_TTL_H = float(os.getenv("LOOKUP_TTL_H", "12") or "12")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SEEN_LISTINGS_FILE = os.path.join(BASE_DIR, "seen_listings.json")
@@ -282,6 +289,35 @@ def pick_sold(listing: dict[str, Any], index: dict[str, list[float]], min_needed
     return []
 
 
+_lookup_done: dict[str, float] = {}
+
+
+def _lookup_query(tkey: str, key: str) -> str:
+    platform = "xbox" if "xbox" in key else ("ps4" if "ps4" in key else "")
+    return f"{tkey} {platform}".strip()
+
+
+def lookup_and_store(tkey: str, key: str, exclude_id: str) -> int:
+    """Szuka tej gry na Vinted i dopisuje znalezione ceny do historii. Zwraca liczbę znalezionych ofert."""
+    global _history, _history_dirty
+    _lookup_done[tkey] = time.time()
+    found = lookup_prices(_lookup_query(tkey, key), tkey, exclude_id)
+    if _history is None:
+        _history = _load_history()
+    ent = _history.setdefault(f"title:{tkey}", {})
+    now = time.time()
+    for iid, price in found:
+        if iid not in ent:
+            ent[iid] = [now, price]
+            _history_dirty = True
+    return len(found)
+
+
+def _lookup_allowed(tkey: str) -> bool:
+    last = _lookup_done.get(tkey)
+    return last is None or time.time() - last > LOOKUP_TTL_H * 3600
+
+
 def _history_prices(group: str) -> list[float]:
     return [float(p) for _ts, p in (_history or {}).get(group, {}).values()]
 
@@ -355,11 +391,11 @@ def describe_analysis(a: dict[str, Any]) -> list[str]:
     if a["swap"]:
         parts.append("wspomina wymianę")
     if a["clean"]:
-        parts.append("do wyczyszczenia (możliwa odsprzedaż drożej po czyszczeniu)")
+        parts.append("do wyczyszczenia (można odsprzedać drożej po czyszczeniu)")
     if parts:
-        lines.append("• Opis (analiza słów): " + " | ".join(parts))
+        lines.append("📝 Opis: " + " | ".join(parts))
     if a["excerpt"]:
-        lines.append(f"• Fragment opisu: „{a['excerpt']}\u201d")
+        lines.append(f"💬 „{a['excerpt']}\u201d")
     return lines
 
 
@@ -472,50 +508,55 @@ def evaluate_cap(
 
 def format_alert_message(eval_data: dict[str, Any]) -> str:
     cur = eval_data["currency"]
-    ship_note = "z ogłoszenia" if eval_data["shipping_exact"] else "NIE UDAŁO SIĘ ODCZYTAĆ, zakładam"
+    ship_txt = (
+        f"{eval_data['shipping']:.2f} {cur}"
+        if eval_data["shipping_exact"]
+        else f"{eval_data['shipping']:.2f} {cur} (ZAŁOŻONA, nie udało się odczytać)"
+    )
+    breakdown = (
+        f"oferta {eval_data['offer_price']:.2f} + ochrona {eval_data['protected'] - eval_data['offer_price']:.2f}"
+        f" + wysyłka {ship_txt}"
+    )
+    warnings = []
+    if eval_data.get("ship_note"):
+        warnings.append(eval_data["ship_note"])
     ccy = eval_data.get("seller_ccy")
-    abroad = None
     if ccy and ccy != "PLN":
-        abroad = f"• UWAGA: sprzedawca zza granicy (oferta w {ccy}), wysyłka międzynarodowa może być droższa"
+        warnings.append(f"sprzedawca zza granicy (oferta w {ccy}), wysyłka może być droższa")
 
     if eval_data.get("cap_mode"):
         left = eval_data["max_total"] - eval_data["total_cost"]
         lines = [
-            f"**Okazja w limicie:** {eval_data['title']}",
-            f"• Cena oferty: **{eval_data['offer_price']:.2f} {cur}** (z ochroną: {eval_data['protected']:.2f} {cur})",
-            f"• Wysyłka ({ship_note}): **{eval_data['shipping']:.2f} {cur}**",
-            f"• Razem z dostawą: **{eval_data['total_cost']:.2f} {cur}** (limit: do {eval_data['max_total']:.0f} {cur}, zostaje {left:.2f} {cur})",
+            f"🟢 **OKAZJA W LIMICIE:** {eval_data['title']}",
+            f"💰 Razem z dostawą: **{eval_data['total_cost']:.2f} {cur}** "
+            f"(limit do {eval_data['max_total']:.0f} {cur}, zostaje {left:.2f} {cur})",
+            f"🧾 {breakdown}",
         ]
     else:
+        if eval_data.get("market_source") == "sprzedane":
+            source = f"mediana {eval_data['n_sold']} ofert, które zniknęły po wystawieniu (sprzedane)"
+        else:
+            source = "dolny percentyl cen ofert (jeszcze brak danych o sprzedaży)"
         lines = [
-            f"**Potencjalna okazja:** {eval_data['title']}",
-            f"• Cena oferty: **{eval_data['offer_price']:.2f} {cur}** (z ochroną: {eval_data['protected']:.2f} {cur})",
-            f"• Wysyłka ({ship_note}): **{eval_data['shipping']:.2f} {cur}**",
-            f"• Razem płacisz: **{eval_data['total_cost']:.2f} {cur}**",
-            (
-                f"• Cena sprzedaży (mediana {eval_data['n_sold']} ofert, które zniknęły po wystawieniu): "
-                f"**{eval_data['median_price']:.2f} {cur}**"
-                if eval_data.get("market_source") == "sprzedane"
-                else f"• Cena rynkowa (dolny percentyl cen ofert; brak danych o sprzedaży): **{eval_data['median_price']:.2f} {cur}**"
-            ),
-            (
-                f"• Teraz wystawione ({eval_data['n_comps']}), najtańsze: "
+            f"🟢 **OKAZJA:** {eval_data['title']}",
+            f"💰 Płacisz razem: **{eval_data['total_cost']:.2f} {cur}**",
+            f"🧾 {breakdown}",
+            f"📈 Sprzedasz za ok. **{eval_data['median_price']:.2f} {cur}** → zysk ok. **{eval_data['profit']:.2f} {cur}** "
+            f"({eval_data['discount_ratio'] * 100:.0f}% taniej niż rynek)",
+            f"ℹ️ Skąd cena: {source}",
+        ]
+        if eval_data["n_comps"]:
+            lines.append(
+                f"🔎 Teraz wystawione: {eval_data['n_comps']}, najtańsze: "
                 + ", ".join(f"{x:.0f}" for x in eval_data["cheapest"])
                 + f" | mediana ofert: {eval_data['real_median']:.0f}"
-                if eval_data["n_comps"]
-                else "• Teraz wystawione: brak porównań w pamięci"
-            ),
-            f"• Szacowany zysk po odsprzedaży za cenę rynkową: **{eval_data['profit']:.2f} {cur}** "
-            f"(-{eval_data['discount_ratio'] * 100:.0f}% względem ceny rynkowej)",
-        ]
-    if eval_data.get("ship_note"):
-        lines.append(f"• UWAGA: {eval_data['ship_note']}")
-    if abroad:
-        lines.append(abroad)
+            )
+    for w in warnings:
+        lines.append(f"⚠️ {w}")
     if eval_data.get("desc"):
         lines.extend(describe_analysis(eval_data["desc"]))
     if eval_data["url"]:
-        lines.append(f"• Link: {eval_data['url']}")
+        lines.append(f"🔗 {eval_data['url']}")
     return "\n".join(lines)
 
 
@@ -669,6 +710,12 @@ def poll_commands() -> None:
         f"{DISCORD_API}/channels/{ALERT_CHANNEL_ID}/messages",
         headers=_bot_headers(), params=params, timeout=15,
     )
+    if r.status_code == 429:  # limit zapytań Discorda: poczekaj, o ile prosi
+        try:
+            time.sleep(float(r.json().get("retry_after", 2)) + 0.5)
+        except (ValueError, TypeError):
+            time.sleep(3)
+        return
     if r.status_code != 200:
         print(f"[WARN] Nie mogę czytać kanału ({r.status_code}): {r.text[:150]}")
         return
@@ -688,15 +735,23 @@ def poll_commands() -> None:
             print("[WARN] Treść wiadomości jest pusta: włącz Message Content Intent w Discord Developer Portal.")
         if content == "!status":
             send_alert(
-                f"Bot działa | Interwał: {LOOP_INTERVAL_SECONDS}s | "
-                f"Ostatni przebieg: {LAST_RUN.get('time', 'jeszcze nie było')} | "
-                f"Ofert: {LAST_RUN.get('offers', 0)} | Zapamiętane: {LAST_RUN.get('seen', 0)} | "
-                f"Śledzone: {LAST_RUN.get('tracked', 0)} | Próbki sprzedaży: {LAST_RUN.get('sold_samples', 0)}",
+                "✅ **Bot działa**\n"
+                f"⏱ Ostatni przegląd: {LAST_RUN.get('time', 'jeszcze nie było')} (co {LOOP_INTERVAL_SECONDS} s), "
+                f"pasujących ofert: {LAST_RUN.get('offers', 0)}\n"
+                f"🧠 Pamięć: zapamiętane {LAST_RUN.get('seen', 0)}, śledzone {LAST_RUN.get('tracked', 0)}, "
+                f"próbki sprzedaży {LAST_RUN.get('sold_samples', 0)}",
                 channel_id=ALERT_CHANNEL_ID,
             )
 
 
-_sweep_no = 0
+def _command_loop() -> None:
+    """Osobny wątek: komendy (!status) są obsługiwane od razu, nawet gdy trwa długi przegląd Vinted."""
+    while True:
+        try:
+            poll_commands()
+        except Exception as exc:
+            print(f"[ERROR] Błąd odczytu komend: {exc}", flush=True)
+        time.sleep(COMMAND_POLL_SECONDS)
 
 
 def run_once() -> None:
@@ -716,11 +771,12 @@ def run_once() -> None:
     LAST_RUN.update({"time": time.strftime("%H:%M:%S"), "offers": len(main_offers), "seen": len(seen_main)})
 
     changed = {"main": False, "friend": False}
+    lookups_used = 0
     nocomp: dict[str, int] = {}
     nocomp_examples: list[str] = []
     details_used = 0
     stats = {"nowe": 0, "bez porównań": 0, "za mała zniżka": 0, "za mały zysk": 0,
-             "ponad limit": 0, "sprawdzono wysyłkę": 0, "wada w opisie": 0, "alerty": 0}
+             "ponad limit": 0, "sprawdzono wysyłkę": 0, "wada w opisie": 0, "wyceny na żądanie": 0, "alerty": 0}
 
     for listing in listings:
         listing_id = str(listing.get("id", "")).strip()
@@ -753,6 +809,19 @@ def run_once() -> None:
             evaluation = evaluate_cap(listing)
         else:
             evaluation = evaluate_listing(listing, comps, sold=sold)
+            tkey_l = str(listing.get("tkey", "")).strip()
+            key_l = str(listing.get("key", "")).strip()
+            if evaluation is None and tkey_l and lookups_used < MAX_LOOKUPS_PER_RUN and _lookup_allowed(tkey_l):
+                # rzadka gra bez porównań: wyszukujemy ją na żądanie i oceniamy jeszcze raz
+                lookups_used += 1
+                stats["wyceny na żądanie"] += 1
+                try:
+                    lookup_and_store(tkey_l, key_l, listing_id)
+                except Exception as exc:
+                    print(f"[WARN] Wycena na żądanie nie powiodła się ({tkey_l}): {exc}", flush=True)
+                time.sleep(DETAIL_PAUSE)
+                comps = pick_comps(listing, comparables_by_key, FRIEND_MIN_COMPS if is_friend else MIN_COMPS)
+                evaluation = evaluate_listing(listing, comps, sold=sold)
             if evaluation is None:
                 # za mało porównań: NIE oznaczamy jako widziane, ocenimy ponownie przy kolejnym przebiegu
                 stats["bez porównań"] += 1
@@ -761,8 +830,8 @@ def run_once() -> None:
                 if len(nocomp_examples) < 3:
                     tk = str(listing.get("tkey", "")).strip()
                     nocomp_examples.append(
-                        f"{key} | tytuł: {str(listing.get('title', ''))[:35]!r} | klucz: {tk!r} | "
-                        f"w historii: tytuł {len(_history_prices('title:' + tk)) if tk else 0}, wyszukiwanie {len(_history_prices(key))}"
+                        f"{str(listing.get('title', ''))[:40]!r} (ofert tej gry w pamięci: "
+                        f"{len(_history_prices('title:' + tk)) if tk else 0})"
                     )
                 continue
 
@@ -812,12 +881,17 @@ def run_once() -> None:
             mark_seen()
 
     if stats["nowe"]:
-        print("[INFO] Ocena nowych ofert: " + " | ".join(f"{k}: {v}" for k, v in stats.items()), flush=True)
+        reasons = ", ".join(f"{k} {v}" for k, v in stats.items() if v and k not in ("nowe", "alerty"))
+        print(
+            f"[INFO] {time.strftime('%H:%M:%S')} Przegląd: nowe {stats['nowe']}, alerty {stats['alerty']}"
+            + (f" | {reasons}" if reasons else ""),
+            flush=True,
+        )
     if nocomp:
         top = sorted(nocomp.items(), key=lambda kv: kv[1], reverse=True)[:5]
-        print("[INFO] Bez porównań wg wyszukiwania: " + ", ".join(f"{k}: {n}" for k, n in top), flush=True)
+        print("[INFO]   bez porównań wg wyszukiwania: " + ", ".join(f"{k} {n}" for k, n in top), flush=True)
         for ex in nocomp_examples:
-            print("[INFO]   przykład: " + ex, flush=True)
+            print("[INFO]     np. " + ex, flush=True)
     n_sold = sum(len(v) for k, v in sold_idx.items() if k.startswith("title:")) if sold_idx else 0
     LAST_RUN["sold_samples"] = n_sold
     LAST_RUN["tracked"] = len(_tracked or {})
@@ -835,6 +909,7 @@ def main() -> None:
     print(f"[INFO] Bot uruchomiony, tryb: {mode}. Interwał: {LOOP_INTERVAL_SECONDS}s", flush=True)
     if USE_BOT:
         threading.Thread(target=_gateway_thread, daemon=True).start()
+        threading.Thread(target=_command_loop, daemon=True).start()
     next_run = 0.0
     while True:
         if time.time() >= next_run:
@@ -844,12 +919,7 @@ def main() -> None:
             except Exception as exc:
                 print(f"[ERROR] Nieoczekiwany błąd: {exc}", flush=True)
             next_run = max(started + LOOP_INTERVAL_SECONDS, time.time())
-        if USE_BOT:
-            try:
-                poll_commands()
-            except Exception as exc:
-                print(f"[ERROR] Błąd odczytu komend: {exc}", flush=True)
-        time.sleep(COMMAND_POLL_SECONDS)
+        time.sleep(1)
 
 
 if __name__ == "__main__":
