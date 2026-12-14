@@ -85,18 +85,10 @@ def _console(q: str, must: list[str], min_price: int, max_total: int) -> dict[st
     }
 
 
-XBOX_PAD_EXCLUDE = [
-    "na czesci", "czesci", "uszkodz", "zepsut", "dryf", "drift", "nie dziala", "niedziala",
-    "okladk", "naklejk", "skin", "nakladk", "gripy", "etui", "ladowark", "stacja ladowania",
-]
-XBOX_PAD = {"min_price": 40, "max_price": 300, "exclude": XBOX_PAD_EXCLUDE, "pages": 2}
-
 FRIEND_SEARCHES.update({
     "friend_console_xbox_one_s": _console("xbox one s", ["xbox one s|xbox one slim"], 100, 220),
     "friend_console_xbox_one_x": _console("xbox one x", ["xbox one x|xbox onex"], 180, 400),
     "friend_console_xbox_series_s": _console("xbox series s", ["xbox series s|series s"], 250, 600),
-    "friend_pad_xbox_one": {"q": "pad xbox one", "must": ["pad|kontroler|controller", "xbox"], **XBOX_PAD},
-    "friend_pad_xbox_series": {"q": "kontroler xbox series", "must": ["pad|kontroler|controller", "xbox"], **XBOX_PAD},
     "friend_xbox_gry_2": {"q": "gra xbox one", "pages": 2, **XBOX_MODERN_GAME},
     "friend_xbox_gry_series_x": {"q": "gra xbox series x", "pages": 2, **XBOX_MODERN_GAME},
 })
@@ -119,7 +111,7 @@ EXCLUDE_WORDS = [
 PER_PAGE = 40
 MAX_PRICE = 80
 MIN_COMPARABLES = 3
-PAUSE_BETWEEN = float(os.getenv("PAUSE_BETWEEN", "1.5") or "1.5")  # przerwa między zapytaniami (krótsza = szybsza reakcja, ale większe ryzyko blokady)
+PAUSE_BETWEEN = float(os.getenv("PAUSE_BETWEEN", "1.5") or "1.5")
 RATE_LIMIT_SLEEP = float(os.getenv("RATE_LIMIT_SLEEP", "45") or "45")
 
 HEADERS = {
@@ -158,8 +150,6 @@ _PLATFORM_PATTERNS = [
 
 
 def _title_key(title: str) -> str:
-    """Klucz gry z tytułu: bez platformy, języka i ozdobników ("Gra Forza Horizon 5 PL Xbox" = "forza horizon 5"),
-    żeby ogłoszenia tej samej gry trafiały do jednej grupy cen."""
     t = _norm(title)
     for pat in _PLATFORM_PATTERNS:
         t = pat.sub(" ", t)
@@ -353,7 +343,6 @@ def seller_currency(item_id: str) -> str | None:
 
 
 def _json_object_at(t: str, start: int) -> str:
-    """Zwraca obiekt JSON zaczynający się na pozycji start (od '{' do pasującego '}')."""
     depth = 0
     for i in range(start, min(len(t), start + 1500)):
         c = t[i]
@@ -368,9 +357,6 @@ def _json_object_at(t: str, start: int) -> str:
 
 def _shipping_details(html: str) -> tuple[float | None, str, list[str]]:
     t = html.replace('\\"', '"').replace("\\u0022", '"').replace("\\/", "/")
-    # Strona ma obiekty "shipping" z polami originalPrice (katalogowa) i finalPrice (po zniżce).
-    # finalPrice > 0: bierzemy ją. finalPrice = 0 przy originalPrice > 0 to zniżka (np. "deliveryType: all"),
-    # której nie możemy potwierdzić, więc ostrożnie liczymy cenę katalogową i oznaczamy to w notatce.
     finals: list[float] = []
     originals: list[float] = []
     for m in re.finditer(r'"shipping"\s*:\s*(?=\{"type"\s*:\s*"shipping")', t):
@@ -423,7 +409,6 @@ _item_desc: dict[str, str] = {}
 
 
 def _description_from_html(t: str) -> str:
-    """Opis ogłoszenia z kodu strony (znormalizowanego). Zwraca najdłuższy znaleziony tekst opisu."""
     best = ""
     for m in re.finditer(r'[{,]"description"\s*:\s*"', t):
         i = m.end()
@@ -446,7 +431,6 @@ def _description_from_html(t: str) -> str:
 
 
 def fetch_closed(item_id: str) -> str | None:
-    """Stan ogłoszenia ze strony: "closed" (zamknięte = sprzedane lub zdjęte), "open", "gone" (404) albo None (nie wiadomo)."""
     global _ship_session
     item_id = str(item_id)
     for attempt in (1, 2):
@@ -477,12 +461,10 @@ def fetch_closed(item_id: str) -> str | None:
 
 
 def item_description(item_id: str) -> str:
-    """Opis ogłoszenia (pusty, jeśli nie udało się odczytać). Dostępny po fetch_shipping(item_id)."""
     return _item_desc.get(str(item_id), "")
 
 
 def shipping_note(item_id: str) -> str:
-    """Dopisek do alertu o tym, jak policzono wysyłkę (puste, gdy zwykła cena)."""
     return _ship_note.get(str(item_id), "")
 
 
@@ -523,7 +505,6 @@ def fetch_shipping(item_id: str, debug: bool = False) -> float | None:
 
 
 def fetch_vinted(fast: bool = False) -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
-    """fast=True: tylko pierwsza strona wyników (najnowsze oferty), czyli szybki przegląd."""
     listings: list[dict[str, Any]] = []
     comparables: dict[str, list[float]] = {}
     by_title: dict[str, list[float]] = {}
@@ -630,7 +611,6 @@ if __name__ == "__main__":
         print("Stan:", fetch_closed(sys.argv[2]))
         sys.exit(0)
     if len(sys.argv) >= 3 and sys.argv[1] == "probe":
-        # szuka lekkiego adresu (mały JSON zamiast strony 1,5 MB), z którego da się odczytać stan oferty
         sess = _new_session()
         iid = sys.argv[2]
         for url in (
@@ -653,7 +633,6 @@ if __name__ == "__main__":
         print("opis:", repr(d[:600]) if d else "(nie udało się odczytać)")
         sys.exit(0)
     if len(sys.argv) >= 2 and sys.argv[1] == "statuscan":
-        # python3 vinted.py statuscan [ile]: jak strona oznacza oferty sprzedane/usunięte (stare oferty z pamięci bota)
         n = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 8
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_listings.json")
         with open(path, encoding="utf-8") as f:
@@ -676,7 +655,6 @@ if __name__ == "__main__":
         print("Wysyłka:", fetch_shipping(sys.argv[2], debug=True))
         sys.exit(0)
     if len(sys.argv) >= 3 and sys.argv[1] == "shipdump":
-        # python3 vinted.py shipdump ID [cena] [s1|s2|s3|t]
         sess = _new_session()
         r = sess.get(f"{BASE_URL}/items/{sys.argv[2]}", headers={"Accept": "text/html,application/xhtml+xml"}, timeout=25)
         t = _normalize_page(r.text)
@@ -694,7 +672,6 @@ if __name__ == "__main__":
                 print(t[max(0, m.start() - 100): m.end() + 800])
         sys.exit(0)
     if len(sys.argv) >= 2 and sys.argv[1] == "shipscan":
-        # przegląd wysyłki w kilku ofertach naraz: python3 vinted.py shipscan [ile] ["zapytanie"]
         n = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 6
         query = sys.argv[3] if len(sys.argv) >= 4 else "gta 5 ps4"
         sess = _new_session()
@@ -718,6 +695,3 @@ if __name__ == "__main__":
             print("   słowa kluczowe:", words)
             time.sleep(2)
         sys.exit(0)
-    ls, comps = fetch_vinted()
-    for k, v in comps.items():
-        print(k, "mediana:", _median(v), "ofert:", len(v))
