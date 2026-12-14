@@ -111,7 +111,7 @@ EXCLUDE_WORDS = [
 PER_PAGE = 40
 MAX_PRICE = 80
 MIN_COMPARABLES = 3
-PAUSE_BETWEEN = float(os.getenv("PAUSE_BETWEEN", "1.5") or "1.5")
+PAUSE_BETWEEN = float(os.getenv("PAUSE_BETWEEN", "1.5") or "1.5")  # przerwa między zapytaniami (krótsza = szybsza reakcja, ale większe ryzyko blokady)
 RATE_LIMIT_SLEEP = float(os.getenv("RATE_LIMIT_SLEEP", "45") or "45")
 
 HEADERS = {
@@ -150,6 +150,8 @@ _PLATFORM_PATTERNS = [
 
 
 def _title_key(title: str) -> str:
+    """Klucz gry z tytułu: bez platformy, języka i ozdobników ("Gra Forza Horizon 5 PL Xbox" = "forza horizon 5"),
+    żeby ogłoszenia tej samej gry trafiały do jednej grupy cen."""
     t = _norm(title)
     for pat in _PLATFORM_PATTERNS:
         t = pat.sub(" ", t)
@@ -343,6 +345,7 @@ def seller_currency(item_id: str) -> str | None:
 
 
 def _json_object_at(t: str, start: int) -> str:
+    """Zwraca obiekt JSON zaczynający się na pozycji start (od '{' do pasującego '}')."""
     depth = 0
     for i in range(start, min(len(t), start + 1500)):
         c = t[i]
@@ -357,6 +360,9 @@ def _json_object_at(t: str, start: int) -> str:
 
 def _shipping_details(html: str) -> tuple[float | None, str, list[str]]:
     t = html.replace('\\"', '"').replace("\\u0022", '"').replace("\\/", "/")
+    # Strona ma obiekty "shipping" z polami originalPrice (katalogowa) i finalPrice (po zniżce).
+    # finalPrice > 0: bierzemy ją. finalPrice = 0 przy originalPrice > 0 to zniżka (np. "deliveryType: all"),
+    # której nie możemy potwierdzić, więc ostrożnie liczymy cenę katalogową i oznaczamy to w notatce.
     finals: list[float] = []
     originals: list[float] = []
     for m in re.finditer(r'"shipping"\s*:\s*(?=\{"type"\s*:\s*"shipping")', t):
@@ -409,6 +415,7 @@ _item_desc: dict[str, str] = {}
 
 
 def _description_from_html(t: str) -> str:
+    """Opis ogłoszenia z kodu strony (znormalizowanego). Zwraca najdłuższy znaleziony tekst opisu."""
     best = ""
     for m in re.finditer(r'[{,]"description"\s*:\s*"', t):
         i = m.end()
@@ -430,7 +437,34 @@ def _description_from_html(t: str) -> str:
     return best.strip()
 
 
+def lookup_prices(query: str, tkey: str, exclude_id: str = "") -> list[tuple[str, float]]:
+    """Wycena na żądanie: szuka na Vinted tej samej gry (po kluczu tytułu) i zwraca [(id, cena)] jej ofert."""
+    global _ship_session
+    if _ship_session is None:
+        _ship_session = _new_session()
+    items = _search(_ship_session, query, 400, 1)
+    if items is None:  # token wygasł: nowa sesja i jeszcze raz
+        _ship_session = _new_session()
+        items = _search(_ship_session, query, 400, 1)
+    out: list[tuple[str, float]] = []
+    for it in items or []:
+        price = _parse_price(it.get("price"))
+        if price is None or price <= 0:
+            continue
+        title = str(it.get("title", ""))
+        if _title_key(title) != tkey:
+            continue  # inna gra
+        t = _norm(title)
+        if any(_norm(w) in t for w in EXCLUDE_WORDS):
+            continue  # okładki, pudełka itp.
+        iid = str(it.get("id", "")).strip()
+        if iid and iid != exclude_id:
+            out.append((iid, price))
+    return out
+
+
 def fetch_closed(item_id: str) -> str | None:
+    """Stan ogłoszenia ze strony: "closed" (zamknięte = sprzedane lub zdjęte), "open", "gone" (404) albo None (nie wiadomo)."""
     global _ship_session
     item_id = str(item_id)
     for attempt in (1, 2):
@@ -461,10 +495,12 @@ def fetch_closed(item_id: str) -> str | None:
 
 
 def item_description(item_id: str) -> str:
+    """Opis ogłoszenia (pusty, jeśli nie udało się odczytać). Dostępny po fetch_shipping(item_id)."""
     return _item_desc.get(str(item_id), "")
 
 
 def shipping_note(item_id: str) -> str:
+    """Dopisek do alertu o tym, jak policzono wysyłkę (puste, gdy zwykła cena)."""
     return _ship_note.get(str(item_id), "")
 
 
@@ -505,9 +541,12 @@ def fetch_shipping(item_id: str, debug: bool = False) -> float | None:
 
 
 def fetch_vinted(fast: bool = False) -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
+    """fast=True: tylko pierwsza strona wyników (najnowsze oferty), czyli szybki przegląd."""
     listings: list[dict[str, Any]] = []
     comparables: dict[str, list[float]] = {}
     by_title: dict[str, list[float]] = {}
+    skipped_total = 0
+    foreign_total = 0
 
     try:
         session = _new_session()
@@ -587,10 +626,13 @@ def fetch_vinted(fast: bool = False) -> tuple[list[dict[str, Any]], dict[str, li
                     }
                 )
 
-            if foreign:
-                print(f"[INFO] '{query}': pominięto {foreign} ofert z zagranicy")
-            if skipped:
-                print(f"[INFO] '{query}': pominięto {skipped} ofert (okładki, pudełka, za tanie, inne gry)")
+            skipped_total += skipped
+            foreign_total += foreign
+            if SHIPPING_DEBUG:
+                if foreign:
+                    print(f"[INFO] '{query}': pominięto {foreign} ofert z zagranicy")
+                if skipped:
+                    print(f"[INFO] '{query}': pominięto {skipped} niepasujących ofert")
             if len(prices) >= MIN_COMPARABLES:
                 comparables[key] = prices
 
@@ -600,7 +642,12 @@ def fetch_vinted(fast: bool = False) -> tuple[list[dict[str, Any]], dict[str, li
         if len(tprices) >= MIN_COMPARABLES:
             comparables[f"title:{tkey}"] = tprices
 
-    print(f"[INFO] Vinted: {len(listings)} ofert, {len(comparables)} grup z medianą")
+    extra = f", z zagranicy {foreign_total}" if foreign_total else ""
+    print(
+        f"[INFO] {time.strftime('%H:%M:%S')} Vinted ({'szybki' if fast else 'pełny'} przegląd): "
+        f"{len(listings)} pasujących ofert, pominięto {skipped_total} niepasujących{extra}",
+        flush=True,
+    )
     return listings, comparables
 
 
@@ -611,6 +658,7 @@ if __name__ == "__main__":
         print("Stan:", fetch_closed(sys.argv[2]))
         sys.exit(0)
     if len(sys.argv) >= 3 and sys.argv[1] == "probe":
+        # szuka lekkiego adresu (mały JSON zamiast strony 1,5 MB), z którego da się odczytać stan oferty
         sess = _new_session()
         iid = sys.argv[2]
         for url in (
@@ -633,6 +681,7 @@ if __name__ == "__main__":
         print("opis:", repr(d[:600]) if d else "(nie udało się odczytać)")
         sys.exit(0)
     if len(sys.argv) >= 2 and sys.argv[1] == "statuscan":
+        # python3 vinted.py statuscan [ile]: jak strona oznacza oferty sprzedane/usunięte (stare oferty z pamięci bota)
         n = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 8
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_listings.json")
         with open(path, encoding="utf-8") as f:
@@ -655,6 +704,7 @@ if __name__ == "__main__":
         print("Wysyłka:", fetch_shipping(sys.argv[2], debug=True))
         sys.exit(0)
     if len(sys.argv) >= 3 and sys.argv[1] == "shipdump":
+        # python3 vinted.py shipdump ID [cena] [s1|s2|s3|t]
         sess = _new_session()
         r = sess.get(f"{BASE_URL}/items/{sys.argv[2]}", headers={"Accept": "text/html,application/xhtml+xml"}, timeout=25)
         t = _normalize_page(r.text)
@@ -672,6 +722,7 @@ if __name__ == "__main__":
                 print(t[max(0, m.start() - 100): m.end() + 800])
         sys.exit(0)
     if len(sys.argv) >= 2 and sys.argv[1] == "shipscan":
+        # przegląd wysyłki w kilku ofertach naraz: python3 vinted.py shipscan [ile] ["zapytanie"]
         n = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 6
         query = sys.argv[3] if len(sys.argv) >= 4 else "gta 5 ps4"
         sess = _new_session()
@@ -695,3 +746,6 @@ if __name__ == "__main__":
             print("   słowa kluczowe:", words)
             time.sleep(2)
         sys.exit(0)
+    ls, comps = fetch_vinted()
+    for k, v in comps.items():
+        print(k, "mediana:", _median(v), "ofert:", len(v))
