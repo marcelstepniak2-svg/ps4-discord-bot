@@ -754,6 +754,9 @@ def _command_loop() -> None:
         time.sleep(COMMAND_POLL_SECONDS)
 
 
+_sweep_no = 0  # licznik przeglądów (pierwszy i co FULL_SWEEP_EVERY-ty jest pełny)
+
+
 def run_once() -> None:
     global _sweep_no
     seen_main = load_seen_listings(SEEN_LISTINGS_FILE)
